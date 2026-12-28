@@ -1,7 +1,8 @@
 -- Polygons of Lennard-Jones stuff: shaped bodies in molecular dynamics.
--- 400 polygons (convex or not) in a periodic box, stepped by compute
--- kernels (WebGPU) and drawn from the same buffer, coloured by their
--- orientation (what an ordered patch shares). A pair of bodies feels one
+-- 400 polygons (convex or not: regular polygons, stars, rectangles) in a
+-- periodic box, stepped by compute kernels (WebGPU) and drawn from the
+-- same buffer, at a packing fraction (NVT) or a pressure (NPT), with a
+-- panel of parameters. A pair of bodies feels one
 -- of two models (Lennard-Jones: sigma = epsilon = mass = 1):
 --
 --   area    each body's area is made of LJ material (density squared
@@ -20,8 +21,8 @@
 --
 --   milang compile --target web shapes.mi -o shapes.html
 --
--- Keys: S shape, M model, A attraction on / off, up / down (W / X)
--- temperature.
+-- Keys: S shape, M model, A attraction, C colouring, O outlines,
+-- B background, up / down (W / X) temperature, space pause, R restart.
 {loom; scene; keys; events; idiomorph} = import "../deps.mi"
 m = import "std/math"
 _l = import "std/list"
@@ -51,24 +52,40 @@ skins = [0.4000905, 0.5612310]
 wcaCut = 1.122462
 tau = 6.2831853
 
--- a regular polygon's vertices (CCW), side long, an edge at the bottom
-regular k len =
-  rad = len / (2.0 * m.sin (m.pi / float k))
-  map (\j -> (x = rad * m.cos (tau * (float j + 0.5) / float k - m.pi / 2.0); y = rad * m.sin (tau * (float j + 0.5) / float k - m.pi / 2.0))) (range 0 k)
-rect w h = [(x = w / 2.0; y = 0.0 - h / 2.0), (x = w / 2.0; y = h / 2.0), (x = 0.0 - w / 2.0; y = h / 2.0), (x = 0.0 - w / 2.0; y = 0.0 - h / 2.0)]
+-- Shapes are made from the panel's settings: a kind, a number of points,
+-- a star's extension and a rectangle's aspect ratio. Each core polygon has
+-- area 4 (as a 2 x 2 square), so they compare.
+kinds = ["polygon", "star", "rectangle"]
+-- (a shape's settings)
+shapeSpec kind points ext aspect = (kind = kind; points = points; ext = ext; aspect = aspect)
+-- a regular polygon of k sides: R^2 k sin (tau / k) / 2 = 4
+regular k =
+  rad = m.sqrt (8.0 / (float k * m.sin (tau / float k)))
+  map (\j -> pt (rad * m.cos (tau * (float j + 0.5) / float k - m.pi / 2.0)) (rad * m.sin (tau * (float j + 0.5) / float k - m.pi / 2.0))) (range 0 k)
+-- a star of k points: 2k vertices, the tips (ratio as far out as the
+-- others) between them; area k a b sin (pi / k) = 4. ratio 1: a regular
+-- 2k-gon; under 1, the points are the others
+star k ratio =
+  a = m.sqrt (4.0 / (float k * ratio * m.sin (m.pi / float k)))
+  map (\j -> _polar (if (j % 2 == 1) (ratio * a) a) (m.pi * float j / float k + m.pi / 2.0)) (range 0 (2 * k))
+_polar r t = pt (r * m.cos t) (r * m.sin t)
+-- (the extension, -1 to 5, as how far out the tips are: 1 + e up to 0,
+-- then up linearly to 5 at 5; 0 a regular 2k-gon)
+starRatio e = if (e <= 0.0) (1.0 + e) (1.0 + 0.8 * e)
+-- a rectangle, aspect long to 1 wide, area 4
+rect aspect =
+  w = 2.0 * m.sqrt aspect
+  h = 2.0 / m.sqrt aspect
+  [pt (w / 2.0) (0.0 - h / 2.0), pt (w / 2.0) (h / 2.0), pt (0.0 - w / 2.0) (h / 2.0), pt (0.0 - w / 2.0) (0.0 - h / 2.0)]
 pt x y = (x = x; y = y)
 
--- a shape: its vertices (CCW), its name, its meshes' name, its symmetry
--- (the turn that brings it back: tau / fold), and a point the whole
--- outline is seen from (to draw it as a fan); shapeOf puts its centroid
--- at 0 0 and adds its size, inertia and box
-shapes = map shapeOf [(name = "triangles"; mesh = "tri"; verts = regular 3 2.6; fold = 3; hub = pt 0.0 0.0) \
-  , (name = "squares"; mesh = "sq"; verts = regular 4 2.0; fold = 4; hub = pt 0.0 0.0) \
-  , (name = "hexagons"; mesh = "hex"; verts = regular 6 1.3; fold = 6; hub = pt 0.0 0.0) \
-  , (name = "rods"; mesh = "rod"; verts = rect 3.4 1.0; fold = 2; hub = pt 0.0 0.0) \
-  , (name = "L shapes"; mesh = "ell"; verts = [pt 0.0 0.0, pt 3.0 0.0, pt 3.0 1.0, pt 1.0 1.0, pt 1.0 3.0, pt 0.0 3.0]; fold = 1; hub = pt 0.5 0.5) \
-  , (name = "chevrons"; mesh = "vee"; verts = [pt 0.0 (0.0 - 1.2), pt 2.0 0.8, pt 1.3 1.5, pt 0.0 0.2, pt (0.0 - 1.3) 1.5, pt (0.0 - 2.0) 0.8]; fold = 1; hub = pt 0.0 (0.0 - 0.3))]
-shapeAt k = default (error "no shape") (_l.at shapes k)
+-- the shape a spec makes: its vertices (CCW), its name, its symmetry (the
+-- turn that brings it back: tau / fold), and a point the whole outline is
+-- seen from (to draw it as a fan: the centre, for all of these); shapeOf
+-- puts its centroid at 0 0 and adds its size, inertia and areas
+shapeFor sp = shapeOf (if (sp.kind == 0) (name = toString sp.points + "-gons"; mesh = "body"; verts = regular sp.points; fold = sp.points; hub = pt 0.0 0.0) \
+  (if (sp.kind == 1) (name = toString sp.points + "-point stars"; mesh = "body"; verts = star sp.points (starRatio sp.ext); fold = sp.points; hub = pt 0.0 0.0) \
+   (name = "rectangles"; mesh = "body"; verts = rect sp.aspect; fold = if (sp.aspect == 1.0) 4 2; hub = pt 0.0 0.0)))
 
 _at vs k = default (pt 0.0 0.0) (_l.at vs (k % len vs))
 _cross a b = a.x * b.y - a.y * b.x
@@ -117,13 +134,12 @@ params = shader.struct "Params" [shader.field "boxT" shader.f32, shader.field "s
   , shader.field "att" shader.f32, shader.field "rho2" shader.f32, shader.field "nterm" shader.i32]
 -- (what the kernels read: the bodies, the parameters, the shape's
 -- vertices, each body's neighbours (kMax a body, -1 past the last), and
--- the terms of each body's pairs (eMax a pair: force, torque, energy))
+-- the terms of each body's pairs (nterm a pair: force, torque, energy))
 ins = [shader.field "bodies" body, shader.field "params" params, shader.field "verts" (shader.vec 2)]
 nbrIns = [shader.field "bodies" body, shader.field "params" params]
 termIns = [shader.field "bodies" body, shader.field "params" params, shader.field "verts" (shader.vec 2), shader.field "nbr" shader.i32]
 moveIns = [shader.field "bodies" body, shader.field "params" params, shader.field "nbr" shader.i32, shader.field "terms" (shader.vec 4)]
 kMax = 24
-eMax = 72
 
 -- ── Geometry, on the GPU ────────────────────────────────────────
 
@@ -357,18 +373,18 @@ _within pr box p q =
   dot2 d d < pr.bound * pr.bound
 
 -- term e of body i's pair with its neighbour in slot s (t = (i kMax + s)
--- eMax + e), by term (areaTerm or demTerm), or zero
+-- nterm + e), by term (areaTerm or demTerm), or zero
 termWith term t b =
   pr = b.params 0
-  q = t / eMax
-  e = t % eMax
+  q = t / pr.nterm
+  e = t % pr.nterm
   i = q / kMax
   j = b.nbr q
   jj = if (j < 0) i j
   me = b.bodies i
   o = b.bodies jj
   d = nearest me.box (o.pos - me.pos)
-  if (j < 0 || e >= pr.nterm) zero4 (term b pr (frameOf me.pos me.ang) (frameOf (me.pos + d) o.ang) e)
+  if (j < 0) zero4 (term b pr (frameOf me.pos me.ang) (frameOf (me.pos + d) o.ang) e)
 
 -- body i a step later: pushed and turned by its neighbours (each pair's
 -- terms summed, then switched off by the centres' distance, between ron
@@ -399,7 +415,7 @@ _pairSum b pr me i s =
   q = i * kMax + s
   j = b.nbr q
   ne = if (j < 0) 0 pr.nterm
-  go e acc = if (e >= ne) acc (go (e + 1) (acc + b.terms (q * eMax + e)))
+  go e acc = if (e >= ne) acc (go (e + 1) (acc + b.terms (q * pr.nterm + e)))
   r = go 0 zero4
   o = b.bodies (if (j < 0) i j)
   dv = nearest me.box (o.pos - me.pos)
@@ -499,7 +515,7 @@ _onArc v a0 sw r j = pt (v.x + r * m.cos (a0 + sw * float j / float arcs)) (v.y 
 _reflex v n0 n1 r =
   k = r / (1.0 + _dot n0 n1)
   map (\j -> pt (v.x + k * (n0.x + n1.x)) (v.y + k * (n0.y + n1.y))) (range 0 (arcs + 1))
-meshName sh model = sh.mesh + toString model
+meshName sh model = "body" + toString model
 
 -- each body where it is, turned, its colour (tint) by a colouring: what
 -- the body is (its element), its shape's fold (symmetry)
@@ -550,24 +566,31 @@ _bodiesBy f p = scene.item "" |> scene.unlit |> scene.instances "a" body |> scen
 bodyItems = [_bodiesBy placedTurn outlined, _bodiesBy placedTurn painted, _bodiesBy placedSpeed outlined, _bodiesBy placedSpeed painted \
   , _bodiesBy placedSpin outlined, _bodiesBy placedSpin painted, _bodiesBy placedPlain outlined, _bodiesBy placedPlain painted]
 viewOf sh md = scene.frame ((scene.camera [0.5, 0.5, 0.52 / 0.57735] [0.5, 0.5, 0.0]) <- (near = 0.01)) \
-  [default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1))) <- (mesh = meshName sh md.model)] <- (clear = [0.04, 0.05, 0.08])
+  [default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1))) <- (mesh = meshName sh md.model)] <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg))
+-- (the backgrounds: dark, or light to see the outlines against)
+backgrounds = [[0.04, 0.05, 0.08], [0.93, 0.93, 0.91]]
+backgroundNames = ["dark", "light"]
+_bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 
 -- ── The page ────────────────────────────────────────────────────
 
 -- (the model: the backend; frames drawn, steps taken; held keys; the
--- temperature asked for and measured; the shape, model, attraction,
+-- temperature asked for and measured; the shape (its settings, and the
+-- shape they make), model, attraction,
 -- colouring, steps a frame; paused; frames a second (smoothed); the panel
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
-  ; shape = 1; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
+  ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 0; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
   ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi)
 -- (the area of one body, rounded by the model's skin; the box for a
 -- packing fraction)
-areaOf md = default 1.0 (_l.at (shapeAt md.shape).areas md.model)
+areaOf md = default 1.0 (_l.at md.sh.areas md.model)
+-- (the model, its shape made anew from its settings)
+withShape md = md <- (sh = shapeFor (shapeSpec md.shape md.points md.ext md.aspect))
 boxFor md f = m.sqrt (float n * areaOf md / f)
 
 paramsOf md =
-  sh = shapeAt md.shape
+  sh = md.sh
   rcut = if md.att 2.5 wcaCut
   area = md.model == 0
   bt = boxFor md md.phi
@@ -582,23 +605,25 @@ given md w =
   _ = scene.buffer w "sh" "params" params [paramsOf md]
   Nothing
 shaped md w =
-  _ = scene.buffer w "sh" "verts" (shader.vec 2) (shapeAt md.shape).verts
+  _ = scene.buffer w "sh" "verts" (shader.vec 2) md.sh.verts
+  _ = map (\k -> scene.mesh w "sh" (meshName md.sh k) (roundedMesh md.sh (default 0.5 (_l.at skins k)))) [0, 1]
   Nothing
 spawned w =
   _ = scene.run w "sh" spawnK (from = (params = "params"); out = "a"; n = n)
   Nothing
 -- (a step from buffer from to out: neighbours, terms (k, the model's),
 -- move)
-ran k from out w =
+ran k nt from out w =
   _ = scene.run w "sh" nbrK (from = (bodies = from; params = "params"); out = "nbr"; n = n * kMax)
-  _ = scene.run w "sh" k (from = (bodies = from; params = "params"; verts = "verts"; nbr = "nbr"); out = "terms"; n = n * kMax * eMax)
+  _ = scene.run w "sh" k (from = (bodies = from; params = "params"; verts = "verts"; nbr = "nbr"); out = "terms"; n = n * kMax * nt)
   _ = scene.run w "sh" moveK (from = (bodies = from; params = "params"; nbr = "nbr"; terms = "terms"); out = "m"; n = n)
   _ = scene.run w "sh" baroKernel (from = (bodies = "m"; params = "params"); out = out; n = n)
   Nothing
 -- (steps in pairs, a to b and back, so the bodies end in a)
 stepped md =
   k = default (error "no model") (_l.at termKs md.model)
-  Cons (given md) (_l.flatMap (\i -> [ran k "a" "b", ran k "b" "a"]) (range 0 (_pairs md)))
+  nt = (paramsOf md).nterm
+  Cons (given md) (_l.flatMap (\i -> [ran k nt "a" "b", ran k nt "b" "a"]) (range 0 (_pairs md)))
 _pairs md = if md.paused 0 (md.steps / 2)
 skipped w =
   _ = scene.skip w "sh"
@@ -616,16 +641,21 @@ update md msg = msg.kind ->
   "scene.data" = loom.pure (_measured md msg.data.data)
   "event" = _evented md msg.data
   _ = loom.pure md
-_keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shape + 1) % len shapes))) \
+_keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shape + 1) % len kinds))) \
   (if (keys.pressed msg "KeyR") (_reshaped md) \
   (loom.pure (if (keys.pressed msg "KeyM") (md <- (model = (md.model + 1) % len models)) \
     (if (keys.pressed msg "KeyA") (md <- (att = not md.att)) \
     (if (keys.pressed msg "KeyC") (md <- (color = (md.color + 1) % len colorings)) \
     (if (keys.pressed msg "KeyO") (md <- (outline = not md.outline)) \
-    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md)))))))
+    (if (keys.pressed msg "KeyB") (md <- (bg = 1 - md.bg)) \
+    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md))))))))
 -- (the panel's controls: name, and the element's value)
 _evented md d = d.name ->
   "shape" = _reshaped (md <- (shape = _int d.value md.shape))
+  "points" = _reshaped (md <- (points = _int d.value md.points))
+  "ext" = _reshaped (md <- (ext = m.max (m.min (_float d.value md.ext) 5.0) (0.0 - 0.9)))
+  "aspect" = _reshaped (md <- (aspect = m.max (m.min (_float d.value md.aspect) 8.0) 1.0))
+  "bg" = loom.pure (md <- (bg = _int d.value md.bg))
   "model" = loom.pure (md <- (model = _int d.value md.model))
   "att" = loom.pure (md <- (att = d.value == "true"))
   "color" = loom.pure (md <- (color = _int d.value md.color))
@@ -648,7 +678,7 @@ _fixedPhi f = float (round (f * 1000.0)) / 1000.0
 _int s d = default d (toInt s)
 _float s d = default d (toFloat s)
 _reshaped md0 =
-  md = md0 <- (stepsDone = 0)
+  md = withShape (md0 <- (stepsDone = 0))
   loom.withEffects md (if (md.backend == "webgpu") (restart md) [])
 -- (a frame not drawn is skipped: the page sends the next one when this
 -- one is done with; frames a second, smoothed over about half a second)
@@ -657,7 +687,7 @@ _framed md dt = if (md.backend /= "webgpu") (loom.withEffects md [skipped]) \
     ; temp = _clampT (md.temp * (1.0 + 0.01 * keys.axis md.held ["ArrowDown", "KeyX"] ["ArrowUp", "KeyW"])))))
 _smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0.93 * fps + 0.07 / dt))
 _clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
-_frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf (shapeAt md.shape) md)] (if (md.frames % 10 == 1) [readA] [])))
+_frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf md.sh md)] (if (md.frames % 10 == 1) [readA] [])))
 
 -- (what a read of the bodies says: the temperature, the pressure, and the
 -- packing fraction from the box)
@@ -671,8 +701,8 @@ temperature data = if (len data == 0) 0.0 (sum (map (\d -> d.vel.x * d.vel.x + d
 
 -- the view: the parameters' panel, over the canvas's right side (hidden,
 -- a button to show it)
-view md = _style + (if md.panel (_panel md) _shown)
-_style = "<style>body{background:#0a0d14;margin:0}canvas#sh{margin:0 auto}" \
+view md = "<style>body{background:" + _bgCss md + "}</style>" + _style + (if md.panel (_panel md) _shown)
+_style = "<style>body{margin:0}canvas#sh{margin:0 auto}" \
   + "#panel{position:fixed;top:12px;right:12px;width:250px;max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box;padding:12px 14px;" \
   + "background:rgba(14,18,28,.82);backdrop-filter:blur(6px);border:1px solid rgba(140,160,200,.18);border-radius:10px;" \
   + "font:13px/1.35 system-ui,sans-serif;color:#cdd6e4}" \
@@ -691,13 +721,19 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
   + "<div class=\"sub\">" + toString n + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
-  + "<h2>Shape</h2>" + _seg "shape" md.shape (map (\sh -> sh.name) shapes) \
+  + "<h2>Shape</h2>" + _seg "shape" md.shape kinds \
+  + (if (md.shape == 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>points</span></div>" + _segFrom "points" md.points 3 8)) \
+  + (if (md.shape /= 1) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>extension</span><span class=\"num\">" + _fixed md.ext \
+      + " (tips " + _fixed (starRatio md.ext) + "&times;)</span></div><input type=\"range\" id=\"ext\" data-on-input=\"ext\" min=\"-0.9\" max=\"5\" step=\"0.05\" value=\"" + toString md.ext + "\">")) \
+  + (if (md.shape /= 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>aspect ratio</span><span class=\"num\">" + _fixed md.aspect \
+      + "</span></div><input type=\"range\" id=\"aspect\" data-on-input=\"aspect\" min=\"1\" max=\"8\" step=\"0.1\" value=\"" + toString md.aspect + "\">")) \
   + "<h2>Interaction</h2>" + _seg "model" md.model ["area", "DEM (vertex-edge)"] \
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
   + "> attraction (LJ; off: WCA, repulsive only)</label></div>" \
   + "<h2>Colour by</h2>" + _seg "color" md.color colorings \
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"outline\" data-on-change=\"outline\"" + (if md.outline " checked" "") \
   + "> outlines</label></div>" \
+  + "<h2>Background</h2>" + _seg "bg" md.bg backgroundNames \
   + "<h2>Ensemble</h2>" + _seg "ens" md.ens ["NVT", "NPT"] \
   + (if (md.ens == 0) ("<div class=\"row\" style=\"margin-top:6px\"><span>packing fraction <span class=\"num\">" + _fixed3 md.phi + "</span></span>" \
        + "<span>now <span class=\"num\">" + _fixed3 md.measPhi + "</span></span></div>" \
@@ -717,7 +753,10 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<span>steps / s</span><span class=\"num\">" + toString (round (md.fps * float (2 * _pairs md))) + "</span>" \
   + "<span>step</span><span class=\"num\">" + toString md.stepsDone + "</span>" \
   + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span></div>" \
-  + "<div class=\"keys\">keys: S shape &middot; M model &middot; A attraction &middot; C colour &middot; O outlines &middot; up / down (W / X) temperature &middot; space pause &middot; R restart</div></div>"
+  + "<div class=\"keys\">keys: S shape &middot; M model &middot; A attraction &middot; C colour &middot; O outlines &middot; B background &middot; up / down (W / X) temperature &middot; space pause &middot; R restart</div></div>"
+-- (buttons for the numbers lo to hi, one of them on)
+_segFrom name on lo hi = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
+  + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + toString k + "</button>") (range lo (hi + 1))) + "</div>"
 -- (buttons, one of which is on: each sends name with its index)
 _seg name on labels = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
   + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + default "" (_l.at labels k) + "</button>") (range 0 (len labels))) + "</div>"
@@ -728,7 +767,6 @@ _fixed1 x = toString (float (round (x * 10.0)) / 10.0)
 
 main world =
   _ = scene.open world (id = "sh"; width = 640; height = 640; backend = "webgpu")
-  _ = map (\sh -> map (\k -> scene.mesh world "sh" (meshName sh k) (roundedMesh sh (default 0.5 (_l.at skins k)))) [0, 1]) shapes
   _ = scene.frames world "sh" "frame"
   _ = keys.listen world "keys"
   loom.run world (init = loom.pure init; update = update; view = view; render = idiomorph.morph)

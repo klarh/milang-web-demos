@@ -9,7 +9,7 @@ keeps to its libraries. Pushing to `main` compiles the published ones
 | Demo | Description |
 |------|-------------|
 | **[md](md/)** | Lennard-Jones disks: 1024 disks in a periodic box, stepped by WebGPU compute kernels and drawn live. Up and down arrows heat and cool them. |
-| **[shapes](shapes/)** | Polygons of Lennard-Jones stuff: triangles, squares, hexagons, rods, L shapes and chevrons whose areas attract (or only repel) as Lennard-Jones material does, an edge pair at a time; or, for comparison, the vertex-edge sum of DEM. *Not published yet:* it needs milang-bits' shader fix in a release of milang-bits-web. |
+| **[shapes](shapes/)** | Polygons of Lennard-Jones stuff: regular polygons, stars (points and extension) and rectangles (aspect ratio) whose areas attract (or only repel) as Lennard-Jones material does, an edge pair at a time; or, for comparison, the vertex-edge sum of DEM. NVT at a packing fraction or NPT at a pressure, from a panel of parameters. *Not published yet:* it needs milang 0.7.0. |
 
 Games, each a loom program (frames, keys and pointers come in as messages;
 a frame's drawing goes out as an effect):
