@@ -1,0 +1,228 @@
+-- Lantern: find the way out of a dark maze before the lantern's oil runs
+-- dry. Oil cans wait in dead ends. Arrow keys or WASD, or hold a finger
+-- (or the mouse) toward where to go.
+--
+--   milang compile --target web lantern.mi -o lantern.html
+--
+-- A loom program: frames, keys and pointers come as messages; each frame's
+-- drawing is an effect (canvas.drawing).
+{loom; canvas; keys} = import "../deps.mi"
+m = import "std/math"
+_l = import "std/list"
+
+width = 480.0
+height = 360.0
+tile = 48.0
+
+-- ── Mazes ───────────────────────────────────────────────────────
+
+-- (a pseudo-random sequence: the next state; a number 0 to n - 1)
+rnd s = (s * 1103515245 + 12345) % 2147483648
+pick s n = (s / 65536) % n
+nth xs i = if (i <= 0) xs.head (nth xs.tail (i - 1))
+
+-- (a passage between cells a and b, as a number)
+edge a b = if (a < b) (a * 100000 + b) (b * 100000 + a)
+isOpen maze a b = any (\e -> e == edge a b) maze.open
+neighbors w h c = concat (if (c % w > 0) [c - 1] []) (concat (if (c % w < w - 1) [c + 1] []) \
+  (concat (if (c / w > 0) [c - w] []) (if (c / w < h - 1) [c + w] [])))
+member xs x = any (\v -> v == x) xs
+
+-- (a perfect maze, by a random walk that backs up when stuck)
+carve w h seed = _carve w h [0] [0] [] seed
+_carve w h stack visited edges s = stack ->
+  [] = (open = edges; seed = s)
+  [c, ...rest] = _carveFrom w h stack visited edges s (filter (\n -> not (member visited n)) (neighbors w h c))
+_carveFrom w h stack visited edges s free = if (free == []) (_carve w h stack.tail visited edges s) \
+  (_carveTo w h stack visited edges (rnd s) (nth free (pick s (len free))))
+_carveTo w h stack visited edges s n = _carve w h (Cons n stack) (Cons n visited) (Cons (edge stack.head n) edges) s
+
+-- (the cell farthest from the start: the last a search from it reaches)
+farthest maze = _far maze [0] [0]
+_far maze frontier seen = _farNext maze frontier seen \
+  (_l.flatMap (\c -> filter (\n -> isOpen maze c n && not (member seen n)) (neighbors maze.w maze.h c)) frontier)
+_farNext maze frontier seen next = if (next == []) frontier.head (_far maze next (concat next seen))
+
+deadEnds maze = filter (\c -> len (filter (\n -> isOpen maze c n) (neighbors maze.w maze.h c)) == 1) (range 1 (maze.w * maze.h))
+
+-- (the walls, as lines: each cell's east and south ones, and the borders)
+walls maze = concat [seg 0.0 0.0 (float maze.w * tile) 0.0, seg 0.0 0.0 0.0 (float maze.h * tile)] \
+  (_l.flatMap (\c -> _cellWalls maze c) (range 0 (maze.w * maze.h)))
+_cellWalls maze c =
+  left = float (c % maze.w) * tile
+  top = float (c / maze.w) * tile
+  concat (if (c % maze.w == maze.w - 1 || not (isOpen maze c (c + 1))) [seg (left + tile) top (left + tile) (top + tile)] []) \
+    (if (c / maze.w == maze.h - 1 || not (isOpen maze c (c + maze.w))) [seg left (top + tile) (left + tile) (top + tile)] [])
+seg x1 y1 x2 y2 = (x1 = x1; y1 = y1; x2 = x2; y2 = y2)
+
+-- | Level n's maze, from a seed
+makeMaze level seed =
+  w = imin 23 (7 + 2 * level)
+  h = imin 15 (5 + level)
+  c = carve w h seed
+  base = (w = w; h = h; open = c.open; exit = 0; cans = []; segs = [])
+  ex = farthest base
+  cans = _l.take (2 + level) (filter (\d -> d /= ex && (d * 7 + seed) % 3 /= 0) (deadEnds base))
+  base <- (exit = ex; cans = cans; segs = walls base)
+imin a b = if (a < b) a b
+
+-- ── The game ────────────────────────────────────────────────────
+
+-- the model: phase "title", "play", "won" or "lost"; the maze; the
+-- lantern's cell (cx cy), the cell it comes from (fx fy) and how far (t,
+-- 0 to 1); oil (0 to 100), seconds in the dark, held keys, the pointer
+fresh level seed = (phase = "play"; level = level; seed = seed; maze = makeMaze level seed; cx = 0; cy = 0; fx = 0; fy = 0 \
+  ; t = 1.0; oil = 100.0; dark = 0.0; timer = 0.0)
+init = (game = fresh 1 1 <- (phase = "title"); held = keys.empty; ptr = (down = False; x = 0.0; y = 0.0); time = 0.0)
+
+update model msg = msg.kind ->
+  "frame" = loom.withEffects (tick model (_clamp 0.0 0.05 msg.data.dt)) [canvas.drawing "lantern" (scene (tick model (_clamp 0.0 0.05 msg.data.dt)))]
+  "key" = loom.pure (_start (model <- (held = keys.update model.held msg)) (keys.pressed msg ""))
+  "pointer" = loom.pure (_start (model <- (ptr = _pointer model.ptr msg.data)) (msg.data.type == "pointerdown"))
+  "seed" = loom.pure (model <- (game = model.game <- (seed = msg.data.seed)))
+  _ = loom.pure model
+_clamp lo hi x = if (x < lo) lo (if (x > hi) hi x)
+_pointer p d = (down = d.type == "pointerdown" || (d.type == "pointermove" && d.buttons > 0); x = d.x; y = d.y)
+-- (the title goes when a key or the pointer goes down)
+_start model go = if (go && model.game.phase == "title") (model <- (game = fresh 1 model.game.seed)) model
+
+tick model dt = model <- (game = _phase model model.game dt; time = model.time + dt)
+_phase model g dt = g.phase ->
+  "play" = play model g dt
+  "won" = if (g.timer > 1.8) (fresh (g.level + 1) (rnd g.seed)) (g <- (timer = g.timer + dt))
+  "lost" = if (g.timer > 2.2) (fresh g.level g.seed) (g <- (timer = g.timer + dt))
+  _ = g
+
+play model g dt =
+  moved = move model g dt
+  burnt = burn moved dt
+  arrive burnt
+burn g dt =
+  oil = g.oil - dt * (2.6 + 0.3 * float g.level)
+  if (oil > 0.0) (g <- (oil = oil)) (g <- (oil = 0.0; dark = g.dark + dt))
+arrive g = if (g.t < 1.0) g (_arrived g (g.cy * g.maze.w + g.cx))
+_arrived g c = if (c == g.maze.exit) (g <- (phase = "won"; timer = 0.0)) \
+  (if (member g.maze.cans c) (g <- (oil = _clamp 0.0 100.0 (g.oil + 45.0); dark = 0.0; maze = g.maze <- (cans = filter (\x -> x /= c) g.maze.cans))) \
+  (if (g.dark > 4.0) (g <- (phase = "lost"; timer = 0.0)) g))
+
+-- (on the way to a cell; or there, and setting off where asked, if open)
+move model g dt = if (g.t < 1.0) (g <- (t = _clamp 0.0 1.0 (g.t + dt * 5.5))) (_setOff g (wish model g))
+_setOff g d = if (d.dx == 0 && d.dy == 0) g \
+  (g <- (fx = g.cx; fy = g.cy; cx = g.cx + d.dx; cy = g.cy + d.dy; t = 0.0))
+-- (the way asked: keys, or the pointer's side of the lantern; the first
+-- open way of those)
+wish model g =
+  kx = keys.axis model.held ["ArrowLeft", "KeyA"] ["ArrowRight", "KeyD"]
+  ky = keys.axis model.held ["ArrowUp", "KeyW"] ["ArrowDown", "KeyS"]
+  p = screenPos model g
+  px = if model.ptr.down (model.ptr.x - p.x) 0.0
+  py = if model.ptr.down (model.ptr.y - p.y) 0.0
+  tries = concat (_way (if (kx /= 0.0) kx (_dead px)) 0.0) (concat (_way 0.0 (if (ky /= 0.0) ky (_dead py))) \
+    (if (_abs px > _abs py) (concat (_way (_dead px) 0.0) (_way 0.0 (_dead py))) (concat (_way 0.0 (_dead py)) (_way (_dead px) 0.0))))
+  _firstOpen g tries
+_dead v = if (v > 12.0) 1.0 (if (v < 0.0 - 12.0) (0.0 - 1.0) 0.0)
+_abs v = if (v < 0.0) (0.0 - v) v
+_way x y = if (x == 0.0 && y == 0.0) [] [(dx = round x; dy = round y)]
+_firstOpen g ds = ds ->
+  [] = (dx = 0; dy = 0)
+  [d, ...rest] = if (_canGo g d) d (_firstOpen g rest)
+_canGo g d =
+  nx = g.cx + d.dx
+  ny = g.cy + d.dy
+  nx >= 0 && ny >= 0 && nx < g.maze.w && ny < g.maze.h && isOpen g.maze (g.cy * g.maze.w + g.cx) (ny * g.maze.w + nx)
+
+-- ── Drawing ─────────────────────────────────────────────────────
+
+-- (the lantern, in the maze and on the screen)
+mazePos g =
+  e = _ease g.t
+  (x = (float g.fx + (float g.cx - float g.fx) * e + 0.5) * tile; y = (float g.fy + (float g.cy - float g.fy) * e + 0.5) * tile)
+_ease t = t * t * (3.0 - 2.0 * t)
+camera g =
+  p = mazePos g
+  (x = _follow p.x width (float g.maze.w * tile); y = _follow p.y height (float g.maze.h * tile))
+_follow v view size = if (size <= view) ((size - view) / 2.0) (_clamp 0.0 (size - view) (v - view / 2.0))
+screenPos model g =
+  p = mazePos g
+  c = camera g
+  (x = p.x - c.x; y = p.y - c.y)
+
+radius model g = if (g.oil > 0.0) (34.0 + 1.25 * g.oil + 3.0 * m.sin (model.time * 13.0) + 2.0 * m.sin (model.time * 7.3)) \
+  (_clamp 6.0 30.0 (22.0 - 4.0 * g.dark + 4.0 * m.sin (model.time * 31.0)))
+
+scene model = if (model.game.phase == "title") (title model) (game model model.game)
+
+game model g =
+  c = camera g
+  p = screenPos model g
+  r = radius model g
+  near = filter (\s -> _near c s) g.maze.segs
+  concat [canvas.clear "#050508"
+         , canvas.translate (0.0 - c.x) (0.0 - c.y) (concat \
+             [canvas.fill "#1d1a22" (canvas.rect 0.0 0.0 (float g.maze.w * tile) (float g.maze.h * tile)) \
+             , exitDoor model g] \
+             (concat (map (\k -> can model g k) g.maze.cans) \
+               (concat (map (\s -> canvas.stroke "#7a6a58" 6.0 (canvas.line s.x1 s.y1 s.x2 s.y2)) near) [lantern model g]))) \
+         , canvas.fillWith (canvas.radial p.x p.y 0.0 p.x p.y r \
+             [canvas.stop 0.0 "rgba(0,0,0,0)", canvas.stop 0.55 "rgba(0,0,0,0.3)", canvas.stop 1.0 "rgba(0,0,0,0.97)"]) \
+             (canvas.rect 0.0 0.0 width height) \
+         , canvas.blend "lighter" [canvas.fillWith (canvas.radial p.x p.y 0.0 p.x p.y (r * 0.8) \
+             [canvas.stop 0.0 "rgba(255,170,60,0.22)", canvas.stop 1.0 "rgba(255,120,40,0)"]) (canvas.circle p.x p.y (r * 0.8))]] \
+    (concat (hud g) (banner model g))
+_near c s = s.x1 < c.x + width + tile && s.x2 > c.x - tile && s.y1 < c.y + height + tile && s.y2 > c.y - tile
+
+cellCenter g k = (x = (float (k % g.maze.w) + 0.5) * tile; y = (float (k / g.maze.w) + 0.5) * tile)
+
+exitDoor model g =
+  e = cellCenter g g.maze.exit
+  glow = 0.6 + 0.4 * m.sin (model.time * 3.0)
+  canvas.group [canvas.fillWith (canvas.radial e.x e.y 2.0 e.x e.y 22.0 [canvas.stop 0.0 "#bfe8ff", canvas.stop 1.0 "rgba(80,160,255,0)"]) (canvas.circle e.x e.y 22.0) \
+               , canvas.alpha glow [canvas.fill "#dff4ff" (canvas.roundRect (e.x - 9.0) (e.y - 14.0) 18.0 26.0 9.0)]]
+
+can model g k =
+  e = cellCenter g k
+  bob = 2.0 * m.sin (model.time * 4.0 + float k)
+  canvas.translate e.x (e.y + bob) [canvas.fill "#a8752c" (canvas.roundRect (0.0 - 7.0) (0.0 - 9.0) 14.0 18.0 3.0) \
+                                   , canvas.fill "#e9b65a" (canvas.rect (0.0 - 7.0) (0.0 - 3.0) 14.0 4.0) \
+                                   , canvas.fill "#5a3d18" (canvas.rect (0.0 - 2.0) (0.0 - 12.0) 4.0 4.0)]
+
+lantern model g =
+  p = mazePos g
+  flick = 1.0 + 0.15 * m.sin (model.time * 17.0)
+  flame = if (g.oil > 0.0) (6.0 * flick) (2.5 * flick)
+  canvas.translate p.x p.y [canvas.fill "#3a2c1c" (canvas.roundRect (0.0 - 9.0) (0.0 - 11.0) 18.0 22.0 4.0) \
+                           , canvas.fill "#ffd27a" (canvas.ellipse 0.0 0.0 (flame * 0.6) flame) \
+                           , canvas.fill "#fff6d8" (canvas.ellipse 0.0 1.0 (flame * 0.25) (flame * 0.5)) \
+                           , canvas.stroke "#6b5537" 2.0 (canvas.arc 0.0 (0.0 - 11.0) 6.0 3.1416 6.2832)]
+
+hud g =
+  [canvas.fill "rgba(0,0,0,0.5)" (canvas.roundRect 10.0 10.0 124.0 18.0 6.0) \
+  , canvas.fill (if (g.oil > 25.0) "#e9b65a" "#e0603a") (canvas.roundRect 13.0 13.0 (118.0 * g.oil / 100.0) 12.0 4.0) \
+  , canvas.textWith (font = "13px sans-serif"; color = "#d8c8a8"; align = "right") (width - 12.0) 19.0 ("depth " + toString g.level)]
+
+banner model g = g.phase ->
+  "won" = _say "the air moves: a way out" "#bfe8ff"
+  "lost" = _say "the dark closes in" "#e0603a"
+  _ = if (g.oil <= 0.0) (_say "the lantern gutters..." "#e0603a") []
+_say s color = [canvas.textWith (font = "bold 20px Georgia, serif"; color = color; align = "center") (width / 2.0) (height - 30.0) s]
+
+title model =
+  r = 120.0 + 8.0 * m.sin (model.time * 2.0)
+  [canvas.clear "#050508" \
+  , canvas.fillWith (canvas.radial (width / 2.0) 150.0 0.0 (width / 2.0) 150.0 r [canvas.stop 0.0 "rgba(255,190,90,0.35)", canvas.stop 1.0 "rgba(255,120,40,0)"]) (canvas.rect 0.0 0.0 width height) \
+  , canvas.textWith (font = "bold 44px Georgia, serif"; color = "#f6d58e"; align = "center") (width / 2.0) 140.0 "LANTERN" \
+  , canvas.textWith (font = "15px Georgia, serif"; color = "#c9b48e"; align = "center") (width / 2.0) 190.0 "Find the way out before the oil runs dry." \
+  , canvas.textWith (font = "13px sans-serif"; color = "#9c8d72"; align = "center") (width / 2.0) 230.0 "arrows or WASD, or hold toward a way" \
+  , canvas.textWith (font = "13px sans-serif"; color = "#9c8d72"; align = "center") (width / 2.0) 290.0 "press a key, or tap, to begin"]
+
+view model = "<p style=\"color:#9c8d72;font:13px sans-serif;text-align:center\">Lantern: a milang game</p>"
+
+-- (a seed from the world, first)
+seed = \w -> Just (val = (kind = "seed"; data = (seed = w.random.seed 0 % 1000000)))
+
+main world =
+  _ = canvas.open world (id = "lantern"; width = 480; height = 360; background = "#050508")
+  _ = canvas.frames world "lantern" "frame"
+  _ = canvas.pointer world "lantern" "move"
+  _ = keys.listen world "keys"
+  loom.run world (init = loom.withEffects init [seed]; update = update; view = view)

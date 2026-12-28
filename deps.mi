@@ -2,3 +2,4 @@
 loom = import' "github:klarh/milang-bits-web/loom@v0.5.0" (sha256 = "dda7c4a7ca1054bb4bbed2a60a4f4227aed16ef17ce88b53eb30d48454698ff4")
 scene = import' "github:klarh/milang-bits-web/scene@v0.5.0" (sha256 = "dda7c4a7ca1054bb4bbed2a60a4f4227aed16ef17ce88b53eb30d48454698ff4")
 keys = import' "github:klarh/milang-bits-web/keys@v0.5.0" (sha256 = "dda7c4a7ca1054bb4bbed2a60a4f4227aed16ef17ce88b53eb30d48454698ff4")
+canvas = import' "github:klarh/milang-bits-web/canvas@v0.5.0" (sha256 = "dda7c4a7ca1054bb4bbed2a60a4f4227aed16ef17ce88b53eb30d48454698ff4")

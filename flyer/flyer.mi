@@ -1,0 +1,119 @@
+-- Ring flyer: glide down an endless valley through gold rings. Arrow keys
+-- or WASD steer (or hold the pointer toward where to go); missing three
+-- rings, or the ground, ends the flight. Drawn with WebGPU, or WebGL2.
+--
+--   milang compile --target web flyer.mi -o flyer.html
+--
+-- A loom program: frames, keys and pointers come as messages; each
+-- frame's scene is an effect (scene.drawing); the HUD is the view.
+{loom; scene; keys} = import "../deps.mi"
+m = import "std/math"
+_l = import "std/list"
+
+-- ── The valley ──────────────────────────────────────────────────
+
+-- (the ground's height; it repeats every period along z, so tiles of it
+-- meet wherever they are put)
+period = 240.0
+height x z =
+  w = m.tau / period
+  0.018 * x * x + 3.0 * m.sin (x * 0.15 + 2.0 * m.sin (z * w)) * m.cos (z * w * 2.0) + 2.0 * m.sin (z * w * 3.0 + x * 0.05) - 4.0
+groundColor x y z = if (y > 26.0) [0.92, 0.94, 0.97] (if (y > 9.0) [0.48, 0.45, 0.42] \
+  (if (y > 1.0) [0.36, 0.52, 0.28] [0.25, 0.45, 0.30]))
+terrain = scene.grid 120.0 period 72 height groundColor
+
+-- (a paper glider, nose ahead along -z)
+glider = scene.meshOf [0.0, 0.0, 0.0 - 1.3, 0.0 - 1.2, 0.0, 0.6, 1.2, 0.0, 0.6, 0.0, 0.0, 0.4 \
+                      , 0.0, 0.0 - 0.35, 0.5, 0.0, 0.3, 0.7] [] \
+  [1.0, 0.55, 0.15, 1.0, 0.75, 0.3, 1.0, 0.75, 0.3, 0.9, 0.4, 0.1, 0.7, 0.25, 0.1, 1.0, 0.9, 0.6] \
+  [0, 1, 3, 0, 3, 2, 0, 3, 4, 3, 1, 5, 2, 3, 5]
+
+-- ring i: where it hangs (above the ground, in the valley)
+ringAt i =
+  z = 0.0 - 70.0 - 46.0 * float i
+  x = 9.0 * m.sin (float i * 1.7)
+  (x = x; y = height x z + 6.0 + 3.0 * m.sin (float i * 2.3); z = z)
+ringRadius = 2.6
+
+-- ── The flight ──────────────────────────────────────────────────
+
+flight best = (phase = "fly"; x = 0.0; y = 8.0; z = 0.0; vx = 0.0; vy = 0.0; speed = 24.0; score = 0; missed = 0 \
+  ; next = 0; passed = [0 - 1]; timer = 0.0; best = best)
+init = (f = flight 0 <- (phase = "title"); held = keys.empty; ptr = (down = False; x = 0.0; y = 0.0); time = 0.0; backend = ""; why = "")
+
+update model msg = msg.kind ->
+  "frame" = _framed (tick model (_clamp 0.0 0.05 msg.data.dt))
+  "key" = loom.pure (_start (model <- (held = keys.update model.held msg)) (keys.pressed msg ""))
+  "pointer" = loom.pure (_start (model <- (ptr = _pointer msg.data)) (msg.data.type == "pointerdown"))
+  "scene.ready" = loom.pure (model <- (backend = msg.data.backend; why = msg.data.error))
+  _ = loom.pure model
+_framed model = loom.withEffects model [scene.drawing "sky" (view3d model)]
+_clamp lo hi x = if (x < lo) lo (if (x > hi) hi x)
+_pointer d = (down = d.type == "pointerdown" || (d.type == "pointermove" && d.buttons > 0); x = d.x; y = d.y)
+_start model go = if (go && model.f.phase /= "fly" && (model.f.phase == "title" || model.f.timer > 1.0)) \
+  (model <- (f = flight model.f.best)) model
+
+tick model dt = model <- (f = _phase model model.f dt; time = model.time + dt)
+_phase model f dt = f.phase ->
+  "fly" = fly model f dt
+  "over" = f <- (timer = f.timer + dt; speed = f.speed * 0.97; z = f.z - f.speed * dt * 0.3)
+  _ = f <- (z = f.z - 10.0 * dt; x = 4.0 * m.sin (model.time * 0.4); y = height (4.0 * m.sin (model.time * 0.4)) f.z + 9.0)
+
+fly model f dt =
+  sx = keys.axis model.held ["ArrowLeft", "KeyA"] ["ArrowRight", "KeyD"] + (if model.ptr.down (_clamp (0.0 - 1.0) 1.0 ((model.ptr.x - 320.0) / 160.0)) 0.0)
+  sy = keys.axis model.held ["ArrowDown", "KeyS"] ["ArrowUp", "KeyW"] + (if model.ptr.down (_clamp (0.0 - 1.0) 1.0 ((180.0 - model.ptr.y) / 100.0)) 0.0)
+  vx = f.vx + (_clamp (0.0 - 1.0) 1.0 sx * 15.0 - f.vx) * _clamp 0.0 1.0 (dt * 4.0)
+  vy = f.vy + (_clamp (0.0 - 1.0) 1.0 sy * 10.0 - f.vy) * _clamp 0.0 1.0 (dt * 4.0)
+  moved = f <- (vx = vx; vy = vy; x = _clamp (0.0 - 40.0) 40.0 (f.x + vx * dt); y = _clamp 0.0 40.0 (f.y + vy * dt) \
+    ; z = f.z - f.speed * dt; speed = f.speed + 0.45 * dt)
+  rings (crash moved)
+crash f = if (f.y < height f.x f.z + 0.7) (_over f) f
+_over f = f <- (phase = "over"; timer = 0.0; best = if (f.score > f.best) f.score f.best)
+-- (the next ring, once flown past: through it, or not)
+rings f =
+  r = ringAt f.next
+  through = m.hypot (f.x - r.x) (f.y - r.y) < ringRadius
+  if (f.phase /= "fly" || f.z > r.z) f \
+    (_missed (f <- (next = f.next + 1; score = f.score + (if through 1 0); missed = f.missed + (if through 0 1) \
+      ; passed = if through (Cons f.next f.passed) f.passed)))
+_missed f = if (f.missed >= 3) (_over f) f
+
+-- ── Drawing ─────────────────────────────────────────────────────
+
+sky = [0.62, 0.76, 0.92]
+view3d model =
+  f = model.f
+  base = float (round (f.z / period)) * period
+  ground = map (\k -> scene.item "ground" |> scene.at 0.0 0.0 (base - float k * period)) [0 - 1, 0, 1, 2]
+  rs = map (\i -> ring model f i) (range (_imax 0 (f.next - 1)) (f.next + 7))
+  plane = scene.item "glider" |> scene.at f.x f.y f.z |> scene.turned 0.0 (f.vy * 0.04) (0.0 - f.vx * 0.05)
+  cam = scene.camera [f.x * 0.85, f.y + 2.4, f.z + 7.5] [f.x, f.y + 0.6, f.z - 10.0] <- (fov = 65.0; far = 400.0)
+  scene.frame cam (concat ground (concat rs [plane])) \
+    <- (clear = sky; fog = scene.fog sky 70.0 230.0; light = scene.light [0.0 - 0.4, 0.0 - 1.0, 0.0 - 0.3] [1.0, 0.97, 0.88] 0.35)
+_imax a b = if (a > b) a b
+ring model f i =
+  r = ringAt i
+  won = _l.contains f.passed i
+  base = scene.item "ring" |> scene.at r.x r.y r.z |> scene.turned 0.0 1.5708 0.0
+  if won (base |> scene.colored 0.35 0.95 0.45) (base |> scene.colored 1.0 0.8 0.2)
+
+view model =
+  f = model.f
+  status = f.phase ->
+    "title" = "<b>RING FLYER</b> &middot; press a key or tap to fly"
+    "over" = "<b>flight over</b> &middot; " + toString f.score + " rings &middot; press a key or tap to fly again"
+    _ = "rings <b>" + toString f.score + "</b> &middot; missed " + toString f.missed + " of 3"
+  "<div style=\"font:16px Georgia,serif;color:#234;text-align:center;margin:8px\">" + status \
+    + "<div style=\"font:12px sans-serif;color:#678;margin-top:4px\">best " + toString f.best \
+    + " &middot; arrows / WASD or hold the pointer &middot; " + (if (model.backend == "") "starting..." model.backend) \
+    + (if (model.why /= "" && model.backend /= "webgpu") (" <span title=\"" + model.why + "\">(why?)</span>") "") + "</div></div>"
+
+main world =
+  _ = scene.open world (id = "sky"; width = 640; height = 360)
+  _ = scene.mesh world "sky" "ground" terrain
+  _ = scene.mesh world "sky" "ring" (scene.torus ringRadius 0.18 40 10)
+  _ = scene.mesh world "sky" "glider" glider
+  _ = scene.frames world "sky" "frame"
+  _ = scene.pointer world "sky" "steer"
+  _ = keys.listen world "keys"
+  loom.run world (init = loom.pure init; update = update; view = view)

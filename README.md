@@ -1,6 +1,6 @@
 # milang web demos
 
-Demos of [milang](https://github.com/klarh/milang) programs on the web,
+Demos and games of [milang](https://github.com/klarh/milang) programs on the web,
 built on [milang-bits-web](https://github.com/klarh/milang-bits-web)'s
 libraries (pinned in `deps.mi`). They live here so that milang-bits-web
 keeps to its libraries. Pushing to `main` compiles the published ones
@@ -11,7 +11,15 @@ keeps to its libraries. Pushing to `main` compiles the published ones
 | **[md](md/)** | Lennard-Jones disks: 1024 disks in a periodic box, stepped by WebGPU compute kernels and drawn live. Up and down arrows heat and cool them. |
 | **[shapes](shapes/)** | Polygons of Lennard-Jones stuff: triangles, squares, hexagons, rods, L shapes and chevrons whose areas attract (or only repel) as Lennard-Jones material does, an edge pair at a time; or, for comparison, the vertex-edge sum of DEM. *Not published yet:* it needs milang-bits' shader fix in a release of milang-bits-web. |
 
-The GPU demos need a browser with WebGPU.
+Games, each a loom program (frames, keys and pointers come in as messages;
+a frame's drawing goes out as an effect):
+
+| Game | Description |
+|------|-------------|
+| **[Lantern](lantern/)** | (canvas) Find the way out of a dark maze before the lantern's oil runs dry; oil cans wait in dead ends. Arrow keys or WASD, or hold the pointer toward a way. |
+| **[Ring flyer](flyer/)** | (scene) Glide down an endless valley through gold rings; three missed, or the ground, end the flight. Arrow keys or WASD, or hold the pointer. |
+
+md and shapes need a browser with WebGPU; Ring flyer uses WebGPU or WebGL2.
 
 ## Building
 
