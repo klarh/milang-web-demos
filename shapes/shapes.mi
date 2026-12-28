@@ -414,8 +414,10 @@ moveK = scene.kernel moveIns move
 -- a rounded polygon's mesh (as plato draws spheropolygons): the core, a
 -- fan from its hub; each corner, an arc of radius r about it (at a
 -- reflex corner, the point where the edges' offsets meet); each edge, a
--- band joining them. Vertex colours carry what the shading needs: r, 1
--- inside and 0.55 on the rim; g, the shape's fold / 12.
+-- band joining them. Vertex colours carry what the shading needs: r, how
+-- far into the skin (0 on the core, 1 on the rim: across a band, exactly
+-- the distance from the core over r; across a corner's cap, nearly); g,
+-- the shape's fold / 12.
 arcs = 5
 roundedMesh sh r =
   vs = sh.verts
@@ -426,7 +428,8 @@ roundedMesh sh r =
   core = concat [sh.hub.x, sh.hub.y, 0.0] (_l.flatMap (\v -> [v.x, v.y, 0.0]) vs)
   rim = _l.flatMap (\k -> _l.flatMap (\p -> [p.x, p.y, 0.0]) (arcPts k)) idx
   g = float sh.fold / 12.0
-  cols = concat (_l.flatMap (\k -> [1.0, g, 0.0, 1.0]) (range 0 (nv + 1))) (_l.flatMap (\k -> [0.55, g, 0.0, 1.0]) (range 0 (nv * (arcs + 1))))
+  -- (rgb a vertex: scene takes three numbers each)
+  cols = concat (_l.flatMap (\k -> [0.0, g, 0.0]) (range 0 (nv + 1))) (_l.flatMap (\k -> [1.0, g, 0.0]) (range 0 (nv * (arcs + 1))))
   arcAt k j = 1 + nv + (k % nv) * (arcs + 1) + j
   fan = _l.flatMap (\k -> [0, 1 + k, 1 + (k + 1) % nv]) idx
   caps = _l.flatMap (\k -> _l.flatMap (\j -> [1 + k, arcAt k j, arcAt k (j + 1)]) (range 0 arcs)) idx
@@ -454,8 +457,20 @@ placedWith tint v =
   co = m.cos bd.ang
   si = m.sin bd.ang
   p = (x = bd.pos.x + co * v.pos.x - si * v.pos.y; y = bd.pos.y + si * v.pos.x + co * v.pos.y; z = 0.0; w = 1.0)
-  (clip = v.proj * (v.view * p); shade = v.color.r; tint = tint bd (float (round (v.color.g * 12.0))))
-painted s = (r = s.tint.x * s.shade; g = s.tint.y * s.shade; b = s.tint.z * s.shade)
+  (clip = v.proj * (v.view * p); skin = v.color.r; tint = tint bd (float (round (v.color.g * 12.0))))
+-- a point's colour: the tint, a little darker toward the rim; outlined (as
+-- plato draws spheropolygons), times ((1 - skin) / ow)^16 up to 1, dark in
+-- the skin's outer ow
+painted s = _tinted s (1.0 - 0.35 * s.skin)
+outlined s =
+  k = m.min ((1.0 - s.skin) / outlineW) 1.0
+  k2 = k * k
+  k4 = k2 * k2
+  k8 = k4 * k4
+  _tinted s ((1.0 - 0.35 * s.skin) * k8 * k8)
+_tinted s f = (r = s.tint.x * f; g = s.tint.y * f; b = s.tint.z * f)
+-- (how much of the skin the outline is)
+outlineW = 0.45
 
 -- the colourings: by turn modulo the shape's symmetry (a hue: bodies lined
 -- up alike share it), by speed (dark blue, slow, to warm yellow, fast), by
@@ -477,10 +492,12 @@ placedTurn v = placedWith _byTurn v
 placedSpeed v = placedWith _bySpeed v
 placedSpin v = placedWith _bySpin v
 placedPlain v = placedWith _plain v
-_bodiesBy f = scene.item "" |> scene.unlit |> scene.instances "a" body |> scene.vertex f |> scene.shaded painted
-bodyItems = [_bodiesBy placedTurn, _bodiesBy placedSpeed, _bodiesBy placedSpin, _bodiesBy placedPlain]
+_bodiesBy f p = scene.item "" |> scene.unlit |> scene.instances "a" body |> scene.vertex f |> scene.shaded p
+-- (by colouring, then outlined or not)
+bodyItems = [_bodiesBy placedTurn outlined, _bodiesBy placedTurn painted, _bodiesBy placedSpeed outlined, _bodiesBy placedSpeed painted \
+  , _bodiesBy placedSpin outlined, _bodiesBy placedSpin painted, _bodiesBy placedPlain outlined, _bodiesBy placedPlain painted]
 viewOf sh md = scene.frame (scene.camera [sh.box / 2.0, sh.box / 2.0, sh.box * 0.52 / 0.57735] [sh.box / 2.0, sh.box / 2.0, 0.0]) \
-  [default (error "no colouring") (_l.at bodyItems md.color) <- (mesh = meshName sh md.model)] <- (clear = [0.04, 0.05, 0.08])
+  [default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1))) <- (mesh = meshName sh md.model)] <- (clear = [0.04, 0.05, 0.08])
 
 -- ── The page ────────────────────────────────────────────────────
 
@@ -489,7 +506,7 @@ viewOf sh md = scene.frame (scene.camera [sh.box / 2.0, sh.box / 2.0, sh.box * 0
 -- colouring, steps a frame; paused; frames a second (smoothed); the panel
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
-  ; shape = 1; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True)
+  ; shape = 1; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True)
 
 paramsOf md =
   sh = shapeAt md.shape
@@ -544,13 +561,15 @@ _keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shap
   (loom.pure (if (keys.pressed msg "KeyM") (md <- (model = (md.model + 1) % len models)) \
     (if (keys.pressed msg "KeyA") (md <- (att = not md.att)) \
     (if (keys.pressed msg "KeyC") (md <- (color = (md.color + 1) % len colorings)) \
-    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md))))))
+    (if (keys.pressed msg "KeyO") (md <- (outline = not md.outline)) \
+    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md)))))))
 -- (the panel's controls: name, and the element's value)
 _evented md d = d.name ->
   "shape" = _reshaped (md <- (shape = _int d.value md.shape))
   "model" = loom.pure (md <- (model = _int d.value md.model))
   "att" = loom.pure (md <- (att = d.value == "true"))
   "color" = loom.pure (md <- (color = _int d.value md.color))
+  "outline" = loom.pure (md <- (outline = d.value == "true"))
   "temp" = loom.pure (md <- (temp = _clampT (m.pow 10.0 (_float d.value 0.0))))
   "steps" = loom.pure (md <- (steps = 2 * _int d.value (md.steps / 2)))
   "pause" = loom.pure (md <- (paused = not md.paused))
@@ -603,6 +622,8 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
   + "> attraction (LJ; off: WCA, repulsive only)</label></div>" \
   + "<h2>Colour by</h2>" + _seg "color" md.color colorings \
+  + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"outline\" data-on-change=\"outline\"" + (if md.outline " checked" "") \
+  + "> outlines</label></div>" \
   + "<h2>Temperature</h2><div class=\"row\"><span>set <span class=\"num\">" + _fixed md.temp + "</span></span>" \
   + "<span>measured <span class=\"num\">" + _fixed md.meas + "</span></span></div>" \
   + "<input type=\"range\" id=\"temp\" data-on-input=\"temp\" min=\"-1.7\" max=\"0.7\" step=\"0.01\" value=\"" + toString (_log10 md.temp) + "\">" \
@@ -614,7 +635,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<span>steps / s</span><span class=\"num\">" + toString (round (md.fps * float (2 * _pairs md))) + "</span>" \
   + "<span>step</span><span class=\"num\">" + toString md.stepsDone + "</span>" \
   + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span></div>" \
-  + "<div class=\"keys\">keys: S shape &middot; M model &middot; A attraction &middot; C colour &middot; up / down (W / X) temperature &middot; space pause &middot; R restart</div></div>"
+  + "<div class=\"keys\">keys: S shape &middot; M model &middot; A attraction &middot; C colour &middot; O outlines &middot; up / down (W / X) temperature &middot; space pause &middot; R restart</div></div>"
 -- (buttons, one of which is on: each sends name with its index)
 _seg name on labels = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
   + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + default "" (_l.at labels k) + "</button>") (range 0 (len labels))) + "</div>"
