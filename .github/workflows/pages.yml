@@ -1,0 +1,49 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  MILANG_VERSION: v0.6.4
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Install milang
+        run: |
+          mkdir -p "$RUNNER_TEMP/milang" && cd "$RUNNER_TEMP/milang"
+          base=https://github.com/klarh/milang/releases/download/$MILANG_VERSION
+          curl -fsSLO "$base/milang-linux-x86_64"
+          curl -fsSLO "$base/SHA256SUMS"
+          grep ' milang-linux-x86_64$' SHA256SUMS | sha256sum -c -
+          chmod +x milang-linux-x86_64
+          echo "MILANG=$RUNNER_TEMP/milang/milang-linux-x86_64" >> "$GITHUB_ENV"
+      - name: Build
+        run: ./build.sh
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

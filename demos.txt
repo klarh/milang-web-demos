@@ -1,0 +1,4 @@
+# Demos built and published, one a line: directory, title, description.
+# A demo left out here is kept in the repository but not published (one
+# that needs a dependency not yet released, say).
+md	Lennard-Jones disks	1024 disks in a periodic box, stepped by WebGPU compute kernels and drawn live

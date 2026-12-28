@@ -1,0 +1,155 @@
+-- Lennard-Jones disks: molecular dynamics on the GPU, drawn live.
+-- 1024 disks in a periodic box interact through the Lennard-Jones
+-- potential (sigma = epsilon = mass = 1, cut off at 2.5); each frame the
+-- GPU takes several steps of the motion (compute kernels, WebGPU), and
+-- draws the disks from the same buffer, coloured by speed. Up and down
+-- arrows (or W and S) heat and cool them.
+--
+--   milang compile --target web md.mi -o md.html
+--
+-- A loom program: frames and keys come as messages; each frame's steps
+-- and drawing are its effects. Needs WebGPU (WebGL2 has no compute).
+{loom; scene; keys} = import "../deps.mi"
+m = import "std/math"
+_l = import "std/list"
+shader = scene.shader
+{(+); (-); (*); (/)} = scene.ops
+
+-- ── The system ──────────────────────────────────────────────────
+
+side = 32
+n = side * side
+density = 0.7
+box = m.sqrt (float n / density)
+cutoff2 = 2.5 * 2.5
+dt = 0.004
+-- (steps a frame: an even number, so the disks end in buffer a)
+steps = 8
+-- (the temperature the disks start at)
+startT = 1.0
+
+disk = shader.struct "Disk" [shader.field "pos" (shader.vec 2), shader.field "vel" (shader.vec 2)]
+-- (what each step is given: the heat, and the number of disks, read
+-- when the program runs: a loop to a number known when compiling would
+-- be unrolled there)
+params = shader.struct "Params" [shader.field "heat" shader.f32, shader.field "count" shader.i32]
+ins = [shader.field "disks" disk, shader.field "params" params]
+
+-- ── Kernels ─────────────────────────────────────────────────────
+
+-- (a number from 0 to 1 for an integer: the GPU's usual hash)
+fract x = x - floor x
+hash k = fract (m.sin (float k * 12.9898 + 0.5) * 43758.5453)
+
+-- disk i at the start: on a square lattice, moving at a random speed and
+-- direction, disks 2k and 2k + 1 opposite (so the whole does not drift)
+spawn i b =
+  a = box / float side
+  pair = i / 2
+  sign = if (i % 2 == 0) 1.0 (0.0 - 1.0)
+  angle = 6.2831853 * hash pair
+  speed = m.sqrt (2.0 * startT) * (0.5 + hash (pair + 7919))
+  (pos = (x = (float (i % side) + 0.5) * a; y = (float (i / side) + 0.5) * a) \
+  ; vel = (x = sign * speed * m.cos angle; y = sign * speed * m.sin angle))
+
+-- the force on a disk at d from another (d: from the other to it, the
+-- nearest of the other's images), zero beyond the cutoff
+force d same =
+  r2 = d.x * d.x + d.y * d.y
+  s2 = 1.0 / r2
+  s6 = s2 * s2 * s2
+  k = if (same || r2 > cutoff2) 0.0 (24.0 * s2 * s6 * (2.0 * s6 - 1.0))
+  (x = d.x * k; y = d.y * k)
+nearest d = (x = d.x - box * round (d.x / box); y = d.y - box * round (d.y / box))
+wrapped p = (x = p.x - box * floor (p.x / box); y = p.y - box * floor (p.y / box))
+
+-- disk i a step later: pushed by all the others (symplectic Euler: the
+-- velocity first, then the position), its velocity scaled by the heat
+step i b =
+  me = b.disks i
+  heat = (b.params 0).heat
+  count = (b.params 0).count
+  sum j fx fy =
+    f = force (nearest (me.pos - (b.disks j).pos)) (i == j)
+    if (j >= count) (x = fx; y = fy) (sum (j + 1) (fx + f.x) (fy + f.y))
+  f = sum 0 0.0 0.0
+  v = (x = (me.vel.x + f.x * dt) * heat; y = (me.vel.y + f.y * dt) * heat)
+  (pos = wrapped (me.pos + v * dt); vel = v)
+
+spawnK = scene.kernel [] spawn
+stepK = scene.kernel ins step
+
+-- ── Drawing ─────────────────────────────────────────────────────
+
+-- (a disc of radius 0.5, the disks' size, flat in x y)
+segs = 16
+disc = scene.meshOf (concat [0.0, 0.0, 0.0] (_l.flatMap (\k -> [0.5 * m.cos (6.2831853 * float k / float segs), 0.5 * m.sin (6.2831853 * float k / float segs), 0.0]) (range 0 segs))) \
+  [] [] (_l.flatMap (\k -> [0, k + 1, (k + 1) % segs + 1]) (range 0 segs))
+
+-- each disc where its disk is (the box about 0 0), its speed passed on
+placed v =
+  p = v.inst.pos
+  w = (x = p.x - box / 2.0 + v.pos.x; y = p.y - box / 2.0 + v.pos.y; z = 0.0; w = 1.0)
+  (clip = v.proj * (v.view * w); speed = m.sqrt (v.inst.vel.x * v.inst.vel.x + v.inst.vel.y * v.inst.vel.y))
+-- slow blue to fast red
+painted s =
+  t = if (s.speed > 3.0) 1.0 (s.speed / 3.0)
+  (r = 0.15 + 0.85 * t; g = 0.35 + 0.3 * (1.0 - t) * t * 4.0; b = 1.0 - 0.8 * t)
+
+discs = scene.item "disc" |> scene.unlit |> scene.instances "a" disk |> scene.vertex placed |> scene.shaded painted
+-- (the camera far enough back to see the whole box: fov 60)
+view3d = scene.frame (scene.camera [0.0, 0.0, box * 0.55 / 0.57735] [0.0, 0.0, 0.0]) [discs] <- (clear = [0.04, 0.05, 0.08])
+
+-- ── The page ────────────────────────────────────────────────────
+
+init = (backend = ""; why = ""; frames = 0; held = keys.empty; heat = 1.0; temp = startT)
+
+-- (effects: a kernel run, a read, a frame drawn)
+ran from out w =
+  _ = scene.run w "md" stepK (from = (disks = from; params = "params"); out = out; n = n)
+  Nothing
+given heat w =
+  _ = scene.buffer w "md" "params" params [(heat = heat; count = n)]
+  Nothing
+spawnInto w =
+  _ = scene.run w "md" spawnK (from = (); out = "a"; n = n)
+  Nothing
+stepped heat = Cons (given heat) (_l.flatMap (\i -> [ran "a" "b", ran "b" "a"]) (range 0 (steps / 2)))
+skipped w =
+  _ = scene.skip w "md"
+  Nothing
+readA w =
+  _ = scene.read w "md" "a"
+  Nothing
+
+update model msg = msg.kind ->
+  "scene.ready" = loom.withEffects (model <- (backend = msg.data.backend; why = msg.data.error)) \
+    (if (msg.data.backend == "webgpu") [spawnInto] [])
+  "key" = loom.pure (model <- (held = keys.update model.held msg))
+  "frame" = _framed model
+  "scene.data" = loom.pure (model <- (temp = temperature msg.data.data))
+  _ = loom.pure model
+-- (a frame not drawn is skipped: the page sends the next one when this
+-- one is done with)
+_framed model = if (model.backend /= "webgpu") (loom.withEffects model [skipped]) \
+  (_frameWith (model <- (frames = model.frames + 1; heat = 1.0 + 0.002 * keys.axis model.held ["ArrowDown", "KeyS"] ["ArrowUp", "KeyW"])))
+_frameWith model = loom.withEffects model (concat (stepped model.heat) (concat [scene.drawing "md" view3d] (if (model.frames % 30 == 1) [readA] [])))
+
+-- (the temperature: the kinetic energy a disk, 2D)
+temperature data = if (len data == 0) 0.0 (sum (map (\d -> d.vel.x * d.vel.x + d.vel.y * d.vel.y) data) / (2.0 * float (len data)))
+
+view model =
+  status = if (model.backend == "") "starting..." \
+    (if (model.backend /= "webgpu") ("this needs WebGPU (compute), and the browser gave " + model.backend + ": " + model.why) \
+     ("T = " + _fixed model.temp + " &middot; " + toString n + " disks &middot; step " + toString (model.frames * steps) \
+      + (if (model.heat > 1.0) " &middot; heating" (if (model.heat < 1.0) " &middot; cooling" ""))))
+  "<div style=\"font:15px Georgia,serif;color:#cde;background:#0a0d14;text-align:center;padding:6px\"><b>Lennard-Jones disks</b> &middot; " \
+    + status + "<div style=\"font:12px sans-serif;color:#89a;margin-top:3px\">up / down (W / S): heat / cool</div></div>"
+_fixed x = toString (float (round (x * 100.0)) / 100.0)
+
+main world =
+  _ = scene.open world (id = "md"; width = 600; height = 600; backend = "webgpu")
+  _ = scene.mesh world "md" "disc" disc
+  _ = scene.frames world "md" "frame"
+  _ = keys.listen world "keys"
+  loom.run world (init = loom.pure init; update = update; view = view)
