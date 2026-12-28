@@ -40,8 +40,14 @@ gamma = 0.5
 startT = 1.0
 -- (the area model's density, squared)
 rho2 = 4.0
--- (the area fraction the box is made for)
+-- (the packing fraction to start at)
 phi = 0.3
+-- each model's radius of its skin, as WCA's cut would put it: for area,
+-- half the gap at the minimum of two flat faces' energy (a face against a
+-- face, per length: B6 g^-9 / 90 - B3 g^-3 / 12, its minimum at g = 0.800);
+-- for DEM, half of LJ's 2^(1/6). Bodies are drawn with these skins, and the
+-- packing fraction counts their area.
+skins = [0.4000905, 0.5612310]
 wcaCut = 1.122462
 tau = 6.2831853
 
@@ -80,20 +86,32 @@ shapeOf s0 =
   inertia = sum (map (\e -> _cross e.a e.b * (_dot e.a e.a + _dot e.a e.b + _dot e.b e.b)) edges) / (6.0 * area2)
   perim = sum (map (\e -> m.sqrt (_dot (e.b - e.a) (e.b - e.a))) edges)
   circ = fold (\acc v -> m.max acc (m.sqrt (_dot v v))) 0.0 vs
-  rounded = area2 / 2.0 + perim * 0.5 + m.pi * 0.25
-  box = m.max (m.sqrt (float n * rounded / phi)) (float side * (2.0 * circ + 1.3))
+  -- (the corners' turns: positive convex, negative reflex)
+  turns = map (\k -> _sweep (_edgeNormal (_at vs (k + nv - 1)) (_at vs k)) (_edgeNormal (_at vs k) (_at vs (k + 1)))) idx
+  -- (the rounded shape's area for each model's skin r: the core, a band
+  -- along each edge, a sector at each convex corner, less where the bands
+  -- overlap at each reflex one, r^2 tan of half its turn)
+  swept r = area2 / 2.0 + perim * r + sum (map (\t -> if (t > 0.0) (0.5 * r * r * t) (0.0 - r * r * m.tan (0.0 - 0.5 * t))) turns)
   (name = s0.name; mesh = s0.mesh; fold = s0.fold; verts = vs; hub = pt (s0.hub.x - cx) (s0.hub.y - cy) \
-  ; nv = nv; inertia = inertia; circ = circ; box = box)
+  ; nv = nv; inertia = inertia; circ = circ; areas = map swept skins \
+  ; lattice = float side * (2.0 * circ + 1.3))
 
 models = ["area", "DEM"]
 
+-- (a body: where, how fast, turned, turning; its random numbers' seed; and
+-- what every body carries alike, so that each kernel and the drawing have
+-- them at hand: the box's side, and the pressure; and its own share of
+-- the virial)
 body = shader.struct "Body" [shader.field "pos" (shader.vec 2), shader.field "vel" (shader.vec 2) \
-  , shader.field "ang" shader.f32, shader.field "omg" shader.f32, shader.field "seed" shader.f32]
+  , shader.field "ang" shader.f32, shader.field "omg" shader.f32, shader.field "seed" shader.f32 \
+  , shader.field "box" shader.f32, shader.field "vir" shader.f32, shader.field "pres" shader.f32]
 -- (what each step is given, read when the program runs: loops to numbers
 -- known when compiling would be unrolled there). bound: how far apart
 -- two centres can be and still interact; ron: where area's switch
--- begins; att: 1 with attraction, 0 without
-params = shader.struct "Params" [shader.field "box" shader.f32, shader.field "count" shader.i32 \
+-- begins; att: 1 with attraction, 0 without; ens: 0 NVT (the box drawn
+-- toward boxT), 1 NPT (at pressure pset); start: the box to start in
+params = shader.struct "Params" [shader.field "boxT" shader.f32, shader.field "start" shader.f32 \
+  , shader.field "ens" shader.i32, shader.field "pset" shader.f32, shader.field "count" shader.i32 \
   , shader.field "nv" shader.i32, shader.field "temp" shader.f32, shader.field "inertia" shader.f32 \
   , shader.field "rcut" shader.f32, shader.field "bound" shader.f32, shader.field "ron" shader.f32 \
   , shader.field "att" shader.f32, shader.field "rho2" shader.f32, shader.field "nterm" shader.i32]
@@ -104,7 +122,7 @@ ins = [shader.field "bodies" body, shader.field "params" params, shader.field "v
 nbrIns = [shader.field "bodies" body, shader.field "params" params]
 termIns = [shader.field "bodies" body, shader.field "params" params, shader.field "verts" (shader.vec 2), shader.field "nbr" shader.i32]
 moveIns = [shader.field "bodies" body, shader.field "params" params, shader.field "nbr" shader.i32, shader.field "terms" (shader.vec 4)]
-kMax = 16
+kMax = 24
 eMax = 72
 
 -- ── Geometry, on the GPU ────────────────────────────────────────
@@ -330,12 +348,12 @@ neighbour t b =
   pr = b.params 0
   i = t / kMax
   s = t % kMax
-  p = (b.bodies i).pos
+  me = b.bodies i
   go j c = if (j >= pr.count) (0 - 1) \
-    (if (j /= i && _within pr p (b.bodies j).pos) (if (c == s) j (go (j + 1) (c + 1))) (go (j + 1) c))
+    (if (j /= i && _within pr me.box me.pos (b.bodies j).pos) (if (c == s) j (go (j + 1) (c + 1))) (go (j + 1) c))
   go 0 0
-_within pr p q =
-  d = nearest pr.box (q - p)
+_within pr box p q =
+  d = nearest box (q - p)
   dot2 d d < pr.bound * pr.bound
 
 -- term e of body i's pair with its neighbour in slot s (t = (i kMax + s)
@@ -349,7 +367,7 @@ termWith term t b =
   jj = if (j < 0) i j
   me = b.bodies i
   o = b.bodies jj
-  d = nearest pr.box (o.pos - me.pos)
+  d = nearest me.box (o.pos - me.pos)
   if (j < 0 || e >= pr.nterm) zero4 (term b pr (frameOf me.pos me.ang) (frameOf (me.pos + d) o.ang) e)
 
 -- body i a step later: pushed and turned by its neighbours (each pair's
@@ -360,7 +378,7 @@ move i b =
   me = b.bodies i
   pr = b.params 0
   go s acc = if (s >= kMax) acc (go (s + 1) (acc + _pairSum b pr me i s))
-  f = go 0 zero3
+  f = go 0 zero4
   -- (the kicks' random numbers: the body's index and its seed, a Weyl
   -- sequence: a hash fed back into itself settles into a cycle, and its
   -- kicks stop being random)
@@ -372,8 +390,11 @@ move i b =
   v = (x = me.vel.x + (f.x - gamma * me.vel.x) * dt + kv * centred u1; y = me.vel.y + (f.y - gamma * me.vel.y) * dt + kv * centred u2)
   w = me.omg + (f.z / pr.inertia - gamma * me.omg) * dt + kw * centred u3
   a = me.ang + w * dt
-  (pos = wrapped pr.box (me.pos + scaled2 v dt); vel = v; ang = a - tau * floor (a / tau); omg = w; seed = fract (me.seed + 0.6180339887))
--- (the pair in slot s: its terms' sum, switched)
+  (pos = wrapped me.box (me.pos + scaled2 v dt); vel = v; ang = a - tau * floor (a / tau); omg = w; seed = fract (me.seed + 0.6180339887) \
+  ; box = me.box; vir = f.w; pres = me.pres)
+-- (the pair in slot s: its terms' sum, switched; and its share of the
+-- virial, a quarter of r_ij . F_ij: each pair is counted from both ends,
+-- and P A = sum m v^2 / 2 + sum over pairs of r_ij . F_ij / 2 in 2D)
 _pairSum b pr me i s =
   q = i * kMax + s
   j = b.nbr q
@@ -381,25 +402,56 @@ _pairSum b pr me i s =
   go e acc = if (e >= ne) acc (go (e + 1) (acc + b.terms (q * eMax + e)))
   r = go 0 zero4
   o = b.bodies (if (j < 0) i j)
-  dv = nearest pr.box (o.pos - me.pos)
+  dv = nearest me.box (o.pos - me.pos)
   dd = m.max (norm2 dv) 0.000001
   wd = pr.bound - pr.ron
   -- (no switch where ron is bound: DEM's)
   t = if (wd > 0.0) ((dd - pr.ron) / wd) (0.0 - 1.0)
   sw = if (t <= 0.0) 1.0 (1.0 - t * t * t * (10.0 - 15.0 * t + 6.0 * t * t))
   dsw = if (t <= 0.0) 0.0 (0.0 - 30.0 * t * t * (1.0 - t) * (1.0 - t) / wd)
-  (x = sw * r.x + r.w * dsw * dv.x / dd; y = sw * r.y + r.w * dsw * dv.y / dd; z = sw * r.z)
+  fx = sw * r.x + r.w * dsw * dv.x / dd
+  fy = sw * r.y + r.w * dsw * dv.y / dd
+  (x = fx; y = fy; z = sw * r.z; w = 0.0 - 0.25 * (dv.x * fx + dv.y * fy))
+
+-- body i, the box then scaled by the barostat, and the pressure (pres:
+-- its average over about the last 100 steps, for showing; the barostat
+-- uses the step's own). Each
+-- thread sums every body's kinetic energy and virial (400 numbers: cheap),
+-- so all find the same pressure P and the same scale. NVT: the box drawn
+-- toward boxT, by at most 0.02% a step. NPT: stochastic cell rescaling
+-- (Bernetti and Bussi 2020), eps = ln A taking d eps = -(beta / tau)
+-- (P0 - P - T / A) dt + sqrt (2 T beta / (tau A) dt) xi, lengths scaled by
+-- exp (d eps / 2) and velocities by its inverse (its noise from body 0's
+-- seed, alike for all; each step limited to 0.2%).
+baro i b =
+  me = b.bodies i
+  pr = b.params 0
+  go j acc = if (j >= pr.count) acc (go (j + 1) (acc + _energies (b.bodies j)))
+  e = go 0 zero2
+  ar = me.box * me.box
+  p = (e.x + e.y) / ar
+  u = hash ((b.bodies 0).seed * 71.37 + 0.123)
+  de = 0.0 - baroK * (pr.pset - p - pr.temp / ar) * dt + m.sqrt (2.0 * pr.temp * baroK * dt / ar) * centred u
+  sn = if (pr.ens == 1) (m.exp (0.5 * m.max (m.min de 0.002) (0.0 - 0.002))) (m.max (m.min (pr.boxT / me.box) 1.0002) 0.9998)
+  sv = if (pr.ens == 1) sn 1.0
+  bx = me.box * sn
+  (pos = wrapped bx (scaled2 me.pos sn); vel = scaled2 me.vel (1.0 / sv); ang = me.ang; omg = me.omg; seed = me.seed \
+  ; box = bx; vir = me.vir; pres = if (me.pres == 0.0) p (0.99 * me.pres + 0.01 * p))
+_energies d = (x = 0.5 * dot2 d.vel d.vel; y = d.vir)
+zero2 = (x = 0.0; y = 0.0)
+-- (beta / tau: how fast the box answers the pressure)
+baroK = 0.02
 
 -- body i at the start: on a square lattice, turned and moving at random
 spawn i b =
   pr = b.params 0
-  a = pr.box / float side
+  a = pr.start / float side
   h1 = hash (float i * 0.7548776 + 0.1)
   h2 = hash (h1 + 0.37)
   h3 = hash (h2 + 0.61)
   s = m.sqrt pr.temp
   (pos = (x = (float (i % side) + 0.5) * a; y = (float (i / side) + 0.5) * a); vel = (x = s * centred h1; y = s * centred h2) \
-  ; ang = tau * h3; omg = 0.0; seed = hash (h3 + 0.5))
+  ; ang = tau * h3; omg = 0.0; seed = hash (h3 + 0.5); box = pr.start; vir = 0.0; pres = 0.0)
 
 spawnK = scene.kernel [shader.field "params" params] spawn
 nbrK = scene.kernel nbrIns neighbour
@@ -408,6 +460,7 @@ areaTerms t b = termWith areaTerm t b
 demTerms t b = termWith demTerm t b
 termKs = [scene.kernel termIns areaTerms, scene.kernel termIns demTerms]
 moveK = scene.kernel moveIns move
+baroKernel = scene.kernel nbrIns baro
 
 -- ── Drawing ─────────────────────────────────────────────────────
 
@@ -446,8 +499,6 @@ _onArc v a0 sw r j = pt (v.x + r * m.cos (a0 + sw * float j / float arcs)) (v.y 
 _reflex v n0 n1 r =
   k = r / (1.0 + _dot n0 n1)
   map (\j -> pt (v.x + k * (n0.x + n1.x)) (v.y + k * (n0.y + n1.y))) (range 0 (arcs + 1))
--- (how thick a body's skin is drawn, by model: about half its contact gap)
-skins = [0.38, 0.5]
 meshName sh model = sh.mesh + toString model
 
 -- each body where it is, turned, its colour (tint) by a colouring: what
@@ -456,7 +507,9 @@ placedWith tint v =
   bd = v.inst
   co = m.cos bd.ang
   si = m.sin bd.ang
-  p = (x = bd.pos.x + co * v.pos.x - si * v.pos.y; y = bd.pos.y + si * v.pos.x + co * v.pos.y; z = 0.0; w = 1.0)
+  -- (drawn in a box of side 1, so the view follows the box as it changes)
+  k = 1.0 / bd.box
+  p = (x = k * (bd.pos.x + co * v.pos.x - si * v.pos.y); y = k * (bd.pos.y + si * v.pos.x + co * v.pos.y); z = 0.0; w = 1.0)
   (clip = v.proj * (v.view * p); skin = v.color.r; tint = tint bd (float (round (v.color.g * 12.0))))
 -- a point's colour: the tint, a little darker toward the rim; outlined (as
 -- plato draws spheropolygons), times ((1 - skin) / ow)^16 up to 1, dark in
@@ -496,7 +549,7 @@ _bodiesBy f p = scene.item "" |> scene.unlit |> scene.instances "a" body |> scen
 -- (by colouring, then outlined or not)
 bodyItems = [_bodiesBy placedTurn outlined, _bodiesBy placedTurn painted, _bodiesBy placedSpeed outlined, _bodiesBy placedSpeed painted \
   , _bodiesBy placedSpin outlined, _bodiesBy placedSpin painted, _bodiesBy placedPlain outlined, _bodiesBy placedPlain painted]
-viewOf sh md = scene.frame (scene.camera [sh.box / 2.0, sh.box / 2.0, sh.box * 0.52 / 0.57735] [sh.box / 2.0, sh.box / 2.0, 0.0]) \
+viewOf sh md = scene.frame ((scene.camera [0.5, 0.5, 0.52 / 0.57735] [0.5, 0.5, 0.0]) <- (near = 0.01)) \
   [default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1))) <- (mesh = meshName sh md.model)] <- (clear = [0.04, 0.05, 0.08])
 
 -- ── The page ────────────────────────────────────────────────────
@@ -506,13 +559,19 @@ viewOf sh md = scene.frame (scene.camera [sh.box / 2.0, sh.box / 2.0, sh.box * 0
 -- colouring, steps a frame; paused; frames a second (smoothed); the panel
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
-  ; shape = 1; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True)
+  ; shape = 1; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
+  ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi)
+-- (the area of one body, rounded by the model's skin; the box for a
+-- packing fraction)
+areaOf md = default 1.0 (_l.at (shapeAt md.shape).areas md.model)
+boxFor md f = m.sqrt (float n * areaOf md / f)
 
 paramsOf md =
   sh = shapeAt md.shape
   rcut = if md.att 2.5 wcaCut
   area = md.model == 0
-  (box = sh.box; count = n; nv = sh.nv; temp = md.temp; inertia = sh.inertia; rcut = rcut \
+  bt = boxFor md md.phi
+  (boxT = bt; start = m.max bt sh.lattice; ens = md.ens; pset = md.pset; count = n; nv = sh.nv; temp = md.temp; inertia = sh.inertia; rcut = rcut \
   ; bound = if area (2.0 * sh.circ + 2.2) (rcut + 2.0 * sh.circ + 0.1) \
   ; ron = if area (2.0 * sh.circ + 1.2) (rcut + 2.0 * sh.circ + 0.1) \
   ; att = if md.att 1.0 0.0; rho2 = rho2; nterm = if area (2 * sh.nv * sh.nv) (sh.nv * sh.nv))
@@ -533,7 +592,8 @@ spawned w =
 ran k from out w =
   _ = scene.run w "sh" nbrK (from = (bodies = from; params = "params"); out = "nbr"; n = n * kMax)
   _ = scene.run w "sh" k (from = (bodies = from; params = "params"; verts = "verts"; nbr = "nbr"); out = "terms"; n = n * kMax * eMax)
-  _ = scene.run w "sh" moveK (from = (bodies = from; params = "params"; nbr = "nbr"; terms = "terms"); out = out; n = n)
+  _ = scene.run w "sh" moveK (from = (bodies = from; params = "params"; nbr = "nbr"; terms = "terms"); out = "m"; n = n)
+  _ = scene.run w "sh" baroKernel (from = (bodies = "m"; params = "params"); out = out; n = n)
   Nothing
 -- (steps in pairs, a to b and back, so the bodies end in a)
 stepped md =
@@ -553,7 +613,7 @@ update md msg = msg.kind ->
     (if (msg.data.backend == "webgpu") (restart md) [])
   "key" = _keyed (md <- (held = keys.update md.held msg)) msg
   "frame" = _framed md msg.data.dt
-  "scene.data" = loom.pure (md <- (meas = temperature msg.data.data))
+  "scene.data" = loom.pure (_measured md msg.data.data)
   "event" = _evented md msg.data
   _ = loom.pure md
 _keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shape + 1) % len shapes))) \
@@ -575,7 +635,16 @@ _evented md d = d.name ->
   "pause" = loom.pure (md <- (paused = not md.paused))
   "restart" = _reshaped md
   "panel" = loom.pure (md <- (panel = not md.panel))
+  "ens" = loom.pure (_ensemble md (_int d.value md.ens))
+  "phi" = loom.pure (md <- (phi = _clampPhi (_float d.value md.phi)))
+  "pset" = loom.pure (md <- (pset = _clampP (m.pow 10.0 (_float d.value 0.0))))
   _ = loom.pure md
+-- (the variable not held follows its measured value, so either ensemble
+-- takes over where the other left off)
+_ensemble md e = md <- (ens = e)
+_clampPhi f = m.max (m.min f 0.95) 0.02
+_clampP p = m.max (m.min p 30.0) 0.01
+_fixedPhi f = float (round (f * 1000.0)) / 1000.0
 _int s d = default d (toInt s)
 _float s d = default d (toFloat s)
 _reshaped md0 =
@@ -588,8 +657,13 @@ _framed md dt = if (md.backend /= "webgpu") (loom.withEffects md [skipped]) \
     ; temp = _clampT (md.temp * (1.0 + 0.01 * keys.axis md.held ["ArrowDown", "KeyX"] ["ArrowUp", "KeyW"])))))
 _smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0.93 * fps + 0.07 / dt))
 _clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
-_frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf (shapeAt md.shape) md)] (if (md.frames % 30 == 1) [readA] [])))
+_frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf (shapeAt md.shape) md)] (if (md.frames % 10 == 1) [readA] [])))
 
+-- (what a read of the bodies says: the temperature, the pressure, and the
+-- packing fraction from the box)
+_measured md data = _measuredBox md data (default 0.0 (_l.at (map (\d -> d.box) data) 0)) (default 0.0 (_l.at (map (\d -> d.pres) data) 0))
+_measuredBox md data bx p = _following (md <- (meas = temperature data; measP = p; measPhi = if (bx > 0.0) (float n * areaOf md / (bx * bx)) md.measPhi))
+_following md = if (md.ens == 0) (md <- (pset = _clampP md.measP)) (md <- (phi = _clampPhi (_fixedPhi md.measPhi)))
 -- (the temperature of the bodies' motion, 2D, from their velocities)
 temperature data = if (len data == 0) 0.0 (sum (map (\d -> d.vel.x * d.vel.x + d.vel.y * d.vel.y) data) / (2.0 * float (len data)))
 
@@ -615,7 +689,7 @@ _style = "<style>body{background:#0a0d14;margin:0}canvas#sh{margin:0 auto}" \
 _shown = "<button id=\"show\" data-on-click=\"panel\">parameters</button>"
 _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones stuff</h1>" \
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
-  + "<div class=\"sub\">" + toString n + " bodies whose areas interact as Lennard-Jones material</div>" \
+  + "<div class=\"sub\">" + toString n + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
   + "<h2>Shape</h2>" + _seg "shape" md.shape (map (\sh -> sh.name) shapes) \
   + "<h2>Interaction</h2>" + _seg "model" md.model ["area", "DEM (vertex-edge)"] \
@@ -624,6 +698,14 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<h2>Colour by</h2>" + _seg "color" md.color colorings \
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"outline\" data-on-change=\"outline\"" + (if md.outline " checked" "") \
   + "> outlines</label></div>" \
+  + "<h2>Ensemble</h2>" + _seg "ens" md.ens ["NVT", "NPT"] \
+  + (if (md.ens == 0) ("<div class=\"row\" style=\"margin-top:6px\"><span>packing fraction <span class=\"num\">" + _fixed3 md.phi + "</span></span>" \
+       + "<span>now <span class=\"num\">" + _fixed3 md.measPhi + "</span></span></div>" \
+       + "<input type=\"range\" id=\"phi\" data-on-input=\"phi\" min=\"0.05\" max=\"0.95\" step=\"0.005\" value=\"" + toString md.phi + "\">") \
+      ("<div class=\"row\" style=\"margin-top:6px\"><span>pressure <span class=\"num\">" + _fixed md.pset + "</span></span>" \
+       + "<span>packing <span class=\"num\">" + _fixed3 md.measPhi + "</span></span></div>" \
+       + "<input type=\"range\" id=\"pset\" data-on-input=\"pset\" min=\"-2\" max=\"1.5\" step=\"0.01\" value=\"" + toString (_log10 md.pset) + "\">")) \
+  + "<div class=\"row\"><span>measured pressure</span><span class=\"num\">" + _fixed md.measP + "</span></div>" \
   + "<h2>Temperature</h2><div class=\"row\"><span>set <span class=\"num\">" + _fixed md.temp + "</span></span>" \
   + "<span>measured <span class=\"num\">" + _fixed md.meas + "</span></span></div>" \
   + "<input type=\"range\" id=\"temp\" data-on-input=\"temp\" min=\"-1.7\" max=\"0.7\" step=\"0.01\" value=\"" + toString (_log10 md.temp) + "\">" \
@@ -641,6 +723,7 @@ _seg name on labels = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"
   + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + default "" (_l.at labels k) + "</button>") (range 0 (len labels))) + "</div>"
 _log10 t = float (round (m.log t / 2.302585093 * 100.0)) / 100.0
 _fixed x = toString (float (round (x * 100.0)) / 100.0)
+_fixed3 x = toString (float (round (x * 1000.0)) / 1000.0)
 _fixed1 x = toString (float (round (x * 10.0)) / 10.0)
 
 main world =
