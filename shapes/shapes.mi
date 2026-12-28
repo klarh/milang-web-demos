@@ -117,18 +117,18 @@ models = ["area", "DEM"]
 
 -- (a body: where, how fast, turned, turning; its random numbers' seed; and
 -- what every body carries alike, so that each kernel and the drawing have
--- them at hand: the box's side, and the pressure; and its own share of
--- the virial)
+-- them at hand: the box's side, and the pressure; its own share of the
+-- virial; and its bond order psi (re, im: see bondOrder))
 body = shader.struct "Body" [shader.field "pos" (shader.vec 2), shader.field "vel" (shader.vec 2) \
   , shader.field "ang" shader.f32, shader.field "omg" shader.f32, shader.field "seed" shader.f32 \
-  , shader.field "box" shader.f32, shader.field "vir" shader.f32, shader.field "pres" shader.f32]
+  , shader.field "box" shader.f32, shader.field "vir" shader.f32, shader.field "pres" shader.f32, shader.field "psi" (shader.vec 2)]
 -- (what each step is given, read when the program runs: loops to numbers
 -- known when compiling would be unrolled there). bound: how far apart
 -- two centres can be and still interact; ron: where area's switch
 -- begins; att: 1 with attraction, 0 without; ens: 0 NVT (the box drawn
 -- toward boxT), 1 NPT (at pressure pset); start: the box to start in
 params = shader.struct "Params" [shader.field "boxT" shader.f32, shader.field "start" shader.f32 \
-  , shader.field "ens" shader.i32, shader.field "pset" shader.f32, shader.field "count" shader.i32 \
+  , shader.field "ens" shader.i32, shader.field "pset" shader.f32, shader.field "order" shader.i32, shader.field "count" shader.i32 \
   , shader.field "nv" shader.i32, shader.field "temp" shader.f32, shader.field "inertia" shader.f32 \
   , shader.field "rcut" shader.f32, shader.field "bound" shader.f32, shader.field "ron" shader.f32 \
   , shader.field "att" shader.f32, shader.field "rho2" shader.f32, shader.field "nterm" shader.i32]
@@ -407,7 +407,7 @@ move i b =
   w = me.omg + (f.z / pr.inertia - gamma * me.omg) * dt + kw * centred u3
   a = me.ang + w * dt
   (pos = wrapped me.box (me.pos + scaled2 v dt); vel = v; ang = a - tau * floor (a / tau); omg = w; seed = fract (me.seed + 0.6180339887) \
-  ; box = me.box; vir = f.w; pres = me.pres)
+  ; box = me.box; vir = f.w; pres = me.pres; psi = bondOrder b pr me i)
 -- (the pair in slot s: its terms' sum, switched; and its share of the
 -- virial, a quarter of r_ij . F_ij: each pair is counted from both ends,
 -- and P A = sum m v^2 / 2 + sum over pairs of r_ij . F_ij / 2 in 2D)
@@ -428,6 +428,33 @@ _pairSum b pr me i s =
   fx = sw * r.x + r.w * dsw * dv.x / dd
   fy = sw * r.y + r.w * dsw * dv.y / dd
   (x = fx; y = fy; z = sw * r.z; w = 0.0 - 0.25 * (dv.x * fx + dv.y * fy))
+
+-- body i's bond order: psi_n = the mean of e^(i n theta) over its n
+-- nearest neighbours (n = order; theta, the bond's angle), the n-atic
+-- order of the bodies' arrangement (not of their shapes: pentagons pack
+-- hexagonally). The nearest are found from the neighbour list one at a
+-- time: each the closest farther than the last (ties by index).
+bondOrder b pr me i =
+  k = pr.order
+  go r st = if (r >= k) st (go (r + 1) (_nextBond b pr me i st))
+  st = go 0 (x = 0.0 - 1.0; y = 0.0 - 1.0; z = 0.0; w = 0.0)
+  -- (over n, though fewer be within reach: a body with one neighbour
+  -- near is not ordered)
+  c = float k
+  (x = st.z / c; y = st.w / c)
+-- (st: the last bond's length squared and neighbour, and the sum so far)
+_nextBond b pr me i st =
+  go s best = if (s >= kMax) best (go (s + 1) (_closer b pr me i st s best))
+  bst = go 0 (x = 1.0e30; y = 0.0 - 1.0; z = 0.0; w = 0.0)
+  th = float pr.order * m.atan2 bst.w bst.z
+  if (bst.y >= 0.0) (x = bst.x; y = bst.y; z = st.z + m.cos th; w = st.w + m.sin th) st
+_closer b pr me i st s best =
+  j = b.nbr (i * kMax + s)
+  d = nearest me.box ((b.bodies (if (j < 0) i j)).pos - me.pos)
+  dd = dot2 d d
+  fj = float j
+  later = dd > st.x || (dd == st.x && fj > st.y)
+  if (j >= 0 && later && (dd < best.x || (dd == best.x && fj < best.y))) (x = dd; y = fj; z = d.x; w = d.y) best
 
 -- body i, the box then scaled by the barostat, and the pressure (pres:
 -- its average over about the last 100 steps, for showing; the barostat
@@ -452,7 +479,7 @@ baro i b =
   sv = if (pr.ens == 1) sn 1.0
   bx = me.box * sn
   (pos = wrapped bx (scaled2 me.pos sn); vel = scaled2 me.vel (1.0 / sv); ang = me.ang; omg = me.omg; seed = me.seed \
-  ; box = bx; vir = me.vir; pres = if (me.pres == 0.0) p (0.99 * me.pres + 0.01 * p))
+  ; box = bx; vir = me.vir; pres = if (me.pres == 0.0) p (0.99 * me.pres + 0.01 * p); psi = me.psi)
 _energies d = (x = 0.5 * dot2 d.vel d.vel; y = d.vir)
 zero2 = (x = 0.0; y = 0.0)
 -- (beta / tau: how fast the box answers the pressure)
@@ -467,7 +494,7 @@ spawn i b =
   h3 = hash (h2 + 0.61)
   s = m.sqrt pr.temp
   (pos = (x = (float (i % side) + 0.5) * a; y = (float (i / side) + 0.5) * a); vel = (x = s * centred h1; y = s * centred h2) \
-  ; ang = tau * h3; omg = 0.0; seed = hash (h3 + 0.5); box = pr.start; vir = 0.0; pres = 0.0)
+  ; ang = tau * h3; omg = 0.0; seed = hash (h3 + 0.5); box = pr.start; vir = 0.0; pres = 0.0; psi = zero2)
 
 spawnK = scene.kernel [shader.field "params" params] spawn
 nbrK = scene.kernel nbrIns neighbour
@@ -544,7 +571,7 @@ outlineW = 0.45
 -- the colourings: by turn modulo the shape's symmetry (a hue: bodies lined
 -- up alike share it), by speed (dark blue, slow, to warm yellow, fast), by
 -- spin (blue clockwise, orange anticlockwise), or one colour
-colorings = ["orientation", "speed", "spin", "plain"]
+colorings = ["orientation", "speed", "spin", "plain", "|&psi;<sub>n</sub>|", "arg &psi;<sub>n</sub>"]
 _byTurn bd fold =
   h = bd.ang * fold
   (x = 0.55 + 0.45 * m.cos h; y = 0.55 + 0.45 * m.cos (h - 2.0943951); z = 0.55 + 0.45 * m.cos (h + 2.0943951))
@@ -556,15 +583,28 @@ _bySpin bd fold =
   a = m.abs w
   if (w > 0.0) (x = 0.55 + 0.45 * a; y = 0.55 - 0.05 * a; z = 0.55 - 0.45 * a) (x = 0.55 - 0.4 * a; y = 0.55 + 0.05 * a; z = 0.55 + 0.45 * a)
 _plain bd fold = (x = 0.86; y = 0.72; z = 0.5)
+-- (by the bond order's magnitude, 0 to 1: dark purple, teal, yellow; by
+-- its phase: a hue, alike for bodies in one domain)
+_byOrder bd fold =
+  s = m.min (norm2 bd.psi) 1.0
+  t = 2.0 * s
+  u = 2.0 * s - 1.0
+  if (s < 0.5) (x = 0.27 - 0.14 * t; y = 0.02 + 0.55 * t; z = 0.33 + 0.22 * t) (x = 0.13 + 0.86 * u; y = 0.57 + 0.34 * u; z = 0.55 - 0.41 * u)
+_byPhase bd fold =
+  h = m.atan2 bd.psi.y bd.psi.x
+  (x = 0.55 + 0.45 * m.cos h; y = 0.55 + 0.45 * m.cos (h - 2.0943951); z = 0.55 + 0.45 * m.cos (h + 2.0943951))
 -- (named, so their shaders are compiled with the program)
 placedTurn v = placedWith _byTurn v
 placedSpeed v = placedWith _bySpeed v
 placedSpin v = placedWith _bySpin v
 placedPlain v = placedWith _plain v
+placedOrder v = placedWith _byOrder v
+placedPhase v = placedWith _byPhase v
 _bodiesBy f p = scene.item "" |> scene.unlit |> scene.instances "a" body |> scene.vertex f |> scene.shaded p
 -- (by colouring, then outlined or not)
 bodyItems = [_bodiesBy placedTurn outlined, _bodiesBy placedTurn painted, _bodiesBy placedSpeed outlined, _bodiesBy placedSpeed painted \
-  , _bodiesBy placedSpin outlined, _bodiesBy placedSpin painted, _bodiesBy placedPlain outlined, _bodiesBy placedPlain painted]
+  , _bodiesBy placedSpin outlined, _bodiesBy placedSpin painted, _bodiesBy placedPlain outlined, _bodiesBy placedPlain painted \
+  , _bodiesBy placedOrder outlined, _bodiesBy placedOrder painted, _bodiesBy placedPhase outlined, _bodiesBy placedPhase painted]
 viewOf sh md = scene.frame ((scene.camera [0.5, 0.5, 0.52 / 0.57735] [0.5, 0.5, 0.0]) <- (near = 0.01)) \
   [default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1))) <- (mesh = meshName sh md.model)] <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg))
 -- (the backgrounds: dark, or light to see the outlines against)
@@ -580,7 +620,7 @@ _bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 -- colouring, steps a frame; paused; frames a second (smoothed); the panel
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
-  ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 0; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
+  ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 0; order = 6; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
   ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi)
 -- (the area of one body, rounded by the model's skin; the box for a
 -- packing fraction)
@@ -594,7 +634,7 @@ paramsOf md =
   rcut = if md.att 2.5 wcaCut
   area = md.model == 0
   bt = boxFor md md.phi
-  (boxT = bt; start = m.max bt sh.lattice; ens = md.ens; pset = md.pset; count = n; nv = sh.nv; temp = md.temp; inertia = sh.inertia; rcut = rcut \
+  (boxT = bt; start = m.max bt sh.lattice; ens = md.ens; pset = md.pset; order = md.order; count = n; nv = sh.nv; temp = md.temp; inertia = sh.inertia; rcut = rcut \
   ; bound = if area (2.0 * sh.circ + 2.2) (rcut + 2.0 * sh.circ + 0.1) \
   ; ron = if area (2.0 * sh.circ + 1.2) (rcut + 2.0 * sh.circ + 0.1) \
   ; att = if md.att 1.0 0.0; rho2 = rho2; nterm = if area (2 * sh.nv * sh.nv) (sh.nv * sh.nv))
@@ -656,6 +696,7 @@ _evented md d = d.name ->
   "ext" = _reshaped (md <- (ext = m.max (m.min (_float d.value md.ext) 5.0) (0.0 - 0.9)))
   "aspect" = _reshaped (md <- (aspect = m.max (m.min (_float d.value md.aspect) 8.0) 1.0))
   "bg" = loom.pure (md <- (bg = _int d.value md.bg))
+  "order" = loom.pure (md <- (order = _int d.value md.order))
   "model" = loom.pure (md <- (model = _int d.value md.model))
   "att" = loom.pure (md <- (att = d.value == "true"))
   "color" = loom.pure (md <- (color = _int d.value md.color))
@@ -731,6 +772,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
   + "> attraction (LJ; off: WCA, repulsive only)</label></div>" \
   + "<h2>Colour by</h2>" + _seg "color" md.color colorings \
+  + (if (md.color < 4) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>n (bond order, n nearest; 6: hexatic)</span></div>" + _segFrom "order" md.order 2 8)) \
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"outline\" data-on-change=\"outline\"" + (if md.outline " checked" "") \
   + "> outlines</label></div>" \
   + "<h2>Background</h2>" + _seg "bg" md.bg backgroundNames \
