@@ -31,8 +31,12 @@ shader = scene.shader
 
 -- ── The system ──────────────────────────────────────────────────
 
-side = 20
-n = side * side
+-- (how many bodies: the panel's choices, and the first)
+counts = [100, 225, 400, 900, 1600, 2500]
+startCount = 400
+-- (the side of the square lattice they start on)
+sideOf c = _sideFrom c 1
+_sideFrom c k = if (k * k >= c) k (_sideFrom c (k + 1))
 -- (steps a frame: an even number, so the bodies end in buffer a)
 steps = 8
 dt = 0.004
@@ -111,7 +115,7 @@ shapeOf s0 =
   swept r = area2 / 2.0 + perim * r + sum (map (\t -> if (t > 0.0) (0.5 * r * r * t) (0.0 - r * r * m.tan (0.0 - 0.5 * t))) turns)
   (name = s0.name; mesh = s0.mesh; fold = s0.fold; verts = vs; hub = pt (s0.hub.x - cx) (s0.hub.y - cy) \
   ; nv = nv; inertia = inertia; circ = circ; areas = map swept skins \
-  ; lattice = float side * (2.0 * circ + 1.3))
+  ; spacing = 2.0 * circ + 1.3)
 
 models = ["area", "DEM"]
 
@@ -128,7 +132,7 @@ body = shader.struct "Body" [shader.field "pos" (shader.vec 2), shader.field "ve
 -- begins; att: 1 with attraction, 0 without; ens: 0 NVT (the box drawn
 -- toward boxT), 1 NPT (at pressure pset); start: the box to start in
 params = shader.struct "Params" [shader.field "boxT" shader.f32, shader.field "start" shader.f32 \
-  , shader.field "ens" shader.i32, shader.field "pset" shader.f32, shader.field "order" shader.i32, shader.field "count" shader.i32 \
+  , shader.field "ens" shader.i32, shader.field "pset" shader.f32, shader.field "order" shader.i32, shader.field "side" shader.i32, shader.field "count" shader.i32 \
   , shader.field "nv" shader.i32, shader.field "temp" shader.f32, shader.field "inertia" shader.f32 \
   , shader.field "rcut" shader.f32, shader.field "bound" shader.f32, shader.field "ron" shader.f32 \
   , shader.field "att" shader.f32, shader.field "rho2" shader.f32, shader.field "nterm" shader.i32]
@@ -488,12 +492,12 @@ baroK = 0.02
 -- body i at the start: on a square lattice, turned and moving at random
 spawn i b =
   pr = b.params 0
-  a = pr.start / float side
+  a = pr.start / float pr.side
   h1 = hash (float i * 0.7548776 + 0.1)
   h2 = hash (h1 + 0.37)
   h3 = hash (h2 + 0.61)
   s = m.sqrt pr.temp
-  (pos = (x = (float (i % side) + 0.5) * a; y = (float (i / side) + 0.5) * a); vel = (x = s * centred h1; y = s * centred h2) \
+  (pos = (x = (float (i % pr.side) + 0.5) * a; y = (float (i / pr.side) + 0.5) * a); vel = (x = s * centred h1; y = s * centred h2) \
   ; ang = tau * h3; omg = 0.0; seed = hash (h3 + 0.5); box = pr.start; vir = 0.0; pres = 0.0; psi = zero2)
 
 spawnK = scene.kernel [shader.field "params" params] spawn
@@ -620,21 +624,22 @@ _bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 -- colouring, steps a frame; paused; frames a second (smoothed); the panel
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
-  ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 0; order = 6; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
+  ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 1; order = 6; count = startCount; fpsHist = []; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
   ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi)
 -- (the area of one body, rounded by the model's skin; the box for a
 -- packing fraction)
 areaOf md = default 1.0 (_l.at md.sh.areas md.model)
 -- (the model, its shape made anew from its settings)
 withShape md = md <- (sh = shapeFor (shapeSpec md.shape md.points md.ext md.aspect))
-boxFor md f = m.sqrt (float n * areaOf md / f)
+boxFor md f = m.sqrt (float md.count * areaOf md / f)
 
 paramsOf md =
   sh = md.sh
   rcut = if md.att 2.5 wcaCut
   area = md.model == 0
   bt = boxFor md md.phi
-  (boxT = bt; start = m.max bt sh.lattice; ens = md.ens; pset = md.pset; order = md.order; count = n; nv = sh.nv; temp = md.temp; inertia = sh.inertia; rcut = rcut \
+  sd = sideOf md.count
+  (boxT = bt; start = m.max bt (float sd * sh.spacing); ens = md.ens; pset = md.pset; order = md.order; side = sd; count = md.count; nv = sh.nv; temp = md.temp; inertia = sh.inertia; rcut = rcut \
   ; bound = if area (2.0 * sh.circ + 2.2) (rcut + 2.0 * sh.circ + 0.1) \
   ; ron = if area (2.0 * sh.circ + 1.2) (rcut + 2.0 * sh.circ + 0.1) \
   ; att = if md.att 1.0 0.0; rho2 = rho2; nterm = if area (2 * sh.nv * sh.nv) (sh.nv * sh.nv))
@@ -648,12 +653,12 @@ shaped md w =
   _ = scene.buffer w "sh" "verts" (shader.vec 2) md.sh.verts
   _ = map (\k -> scene.mesh w "sh" (meshName md.sh k) (roundedMesh md.sh (default 0.5 (_l.at skins k)))) [0, 1]
   Nothing
-spawned w =
-  _ = scene.run w "sh" spawnK (from = (params = "params"); out = "a"; n = n)
+spawned md w =
+  _ = scene.run w "sh" spawnK (from = (params = "params"); out = "a"; n = md.count)
   Nothing
 -- (a step from buffer from to out: neighbours, terms (k, the model's),
 -- move)
-ran k nt from out w =
+ran k nt n from out w =
   _ = scene.run w "sh" nbrK (from = (bodies = from; params = "params"); out = "nbr"; n = n * kMax)
   _ = scene.run w "sh" k (from = (bodies = from; params = "params"; verts = "verts"; nbr = "nbr"); out = "terms"; n = n * kMax * nt)
   _ = scene.run w "sh" moveK (from = (bodies = from; params = "params"; nbr = "nbr"; terms = "terms"); out = "m"; n = n)
@@ -663,7 +668,7 @@ ran k nt from out w =
 stepped md =
   k = default (error "no model") (_l.at termKs md.model)
   nt = (paramsOf md).nterm
-  Cons (given md) (_l.flatMap (\i -> [ran k nt "a" "b", ran k nt "b" "a"]) (range 0 (_pairs md)))
+  Cons (given md) (_l.flatMap (\i -> [ran k nt md.count "a" "b", ran k nt md.count "b" "a"]) (range 0 (_pairs md)))
 _pairs md = if md.paused 0 (md.steps / 2)
 skipped w =
   _ = scene.skip w "sh"
@@ -671,7 +676,7 @@ skipped w =
 readA w =
   _ = scene.read w "sh" "a"
   Nothing
-restart md = [shaped md, given md, spawned]
+restart md = [shaped md, given md, spawned md]
 
 update md msg = msg.kind ->
   "scene.ready" = loom.withEffects (md <- (backend = msg.data.backend; why = msg.data.error)) \
@@ -692,6 +697,7 @@ _keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shap
 -- (the panel's controls: name, and the element's value)
 _evented md d = d.name ->
   "shape" = _reshaped (md <- (shape = _int d.value md.shape))
+  "count" = _reshaped (md <- (count = default md.count (_l.at counts (_int d.value 2))))
   "points" = _reshaped (md <- (points = _int d.value md.points))
   "ext" = _reshaped (md <- (ext = m.max (m.min (_float d.value md.ext) 5.0) (0.0 - 0.9)))
   "aspect" = _reshaped (md <- (aspect = m.max (m.min (_float d.value md.aspect) 8.0) 1.0))
@@ -724,8 +730,10 @@ _reshaped md0 =
 -- (a frame not drawn is skipped: the page sends the next one when this
 -- one is done with; frames a second, smoothed over about half a second)
 _framed md dt = if (md.backend /= "webgpu") (loom.withEffects md [skipped]) \
-  (_frameWith (md <- (frames = md.frames + 1; stepsDone = md.stepsDone + 2 * _pairs md; fps = _smoothed md.fps dt \
+  (_frameWith (md <- (frames = md.frames + 1; stepsDone = md.stepsDone + 2 * _pairs md; fps = _smoothed md.fps dt; fpsHist = _kept dt md.fpsHist \
     ; temp = _clampT (md.temp * (1.0 + 0.01 * keys.axis md.held ["ArrowDown", "KeyX"] ["ArrowUp", "KeyW"])))))
+-- (the last 150 frames' rates, newest first)
+_kept dt h = if (dt <= 0.0 || dt > 1.0) h (_l.take 150 (Cons (1.0 / dt) h))
 _smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0.93 * fps + 0.07 / dt))
 _clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
 _frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf md.sh md)] (if (md.frames % 10 == 1) [readA] [])))
@@ -733,7 +741,7 @@ _frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing 
 -- (what a read of the bodies says: the temperature, the pressure, and the
 -- packing fraction from the box)
 _measured md data = _measuredBox md data (default 0.0 (_l.at (map (\d -> d.box) data) 0)) (default 0.0 (_l.at (map (\d -> d.pres) data) 0))
-_measuredBox md data bx p = _following (md <- (meas = temperature data; measP = p; measPhi = if (bx > 0.0) (float n * areaOf md / (bx * bx)) md.measPhi))
+_measuredBox md data bx p = _following (md <- (meas = temperature data; measP = p; measPhi = if (bx > 0.0) (float md.count * areaOf md / (bx * bx)) md.measPhi))
 _following md = if (md.ens == 0) (md <- (pset = _clampP md.measP)) (md <- (phi = _clampPhi (_fixedPhi md.measPhi)))
 -- (the temperature of the bodies' motion, 2D, from their velocities)
 temperature data = if (len data == 0) 0.0 (sum (map (\d -> d.vel.x * d.vel.x + d.vel.y * d.vel.y) data) / (2.0 * float (len data)))
@@ -742,8 +750,25 @@ temperature data = if (len data == 0) 0.0 (sum (map (\d -> d.vel.x * d.vel.x + d
 
 -- the view: the parameters' panel, over the canvas's right side (hidden,
 -- a button to show it)
-view md = "<style>body{background:" + _bgCss md + "}</style>" + _style + (if md.panel (_panel md) _shown)
-_style = "<style>body{margin:0}canvas#sh{margin:0 auto}" \
+view md = "<style>body{background:" + _bgCss md + "}</style>" + _style + _trace md + (if md.panel (_panel md) _shown)
+-- the frames a second over the last 150 frames, top left (newest at the
+-- right; lines at 30 and 60)
+_trace md =
+  hs = md.fpsHist
+  top = m.max 70.0 (fold (\a x -> m.max a x) 0.0 hs)
+  y f = 54.0 - 48.0 * m.min f top / top
+  nh = len hs
+  pts = join " " (map (\k -> _fixed1 (156.0 - float k * 150.0 / 149.0) + "," + _fixed1 (y (default 0.0 (_l.at hs k)))) (range 0 nh))
+  guide f = "<line x1=\"6\" x2=\"156\" y1=\"" + _fixed1 (y f) + "\" y2=\"" + _fixed1 (y f) + "\" stroke=\"#7d8aa0\" stroke-width=\"0.6\" stroke-dasharray=\"3 3\"/>" \
+    + "<text x=\"158\" y=\"" + _fixed1 (y f + 3.0) + "\" fill=\"#7d8aa0\" font-size=\"8\">" + toString (round f) + "</text>"
+  "<div id=\"trace\"><div class=\"row\"><span>frames / s</span><span class=\"num\">" + _fixed1 md.fps + "</span></div>" \
+    + "<svg width=\"172\" height=\"58\" viewBox=\"0 0 172 58\">" + guide 30.0 + guide 60.0 \
+    + "<polyline fill=\"none\" stroke=\"#d9b26a\" stroke-width=\"1.4\" points=\"" + pts + "\"/></svg></div>"
+_style = "<style>body{margin:0}" \
+  + "#trace{position:fixed;top:12px;left:12px;padding:8px 10px 4px;background:rgba(14,18,28,.82);backdrop-filter:blur(6px);" \
+  + "border:1px solid rgba(140,160,200,.18);border-radius:10px;font:12px system-ui,sans-serif;color:#cdd6e4}" \
+  + "#trace .row{display:flex;justify-content:space-between}#trace .num{font-variant-numeric:tabular-nums;color:#e8eef8}" \
+  + "canvas#sh{margin:0 auto}" \
   + "#panel{position:fixed;top:12px;right:12px;width:250px;max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box;padding:12px 14px;" \
   + "background:rgba(14,18,28,.82);backdrop-filter:blur(6px);border:1px solid rgba(140,160,200,.18);border-radius:10px;" \
   + "font:13px/1.35 system-ui,sans-serif;color:#cdd6e4}" \
@@ -760,8 +785,9 @@ _style = "<style>body{margin:0}canvas#sh{margin:0 auto}" \
 _shown = "<button id=\"show\" data-on-click=\"panel\">parameters</button>"
 _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones stuff</h1>" \
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
-  + "<div class=\"sub\">" + toString n + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
+  + "<div class=\"sub\">" + toString md.count + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
+  + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
   + "<h2>Shape</h2>" + _seg "shape" md.shape kinds \
   + (if (md.shape == 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>points</span></div>" + _segFrom "points" md.points 3 8)) \
   + (if (md.shape /= 1) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>extension</span><span class=\"num\">" + _fixed md.ext \
@@ -796,6 +822,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<span>step</span><span class=\"num\">" + toString md.stepsDone + "</span>" \
   + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span></div>" \
   + "<div class=\"keys\">keys: S shape &middot; M model &middot; A attraction &middot; C colour &middot; O outlines &middot; B background &middot; up / down (W / X) temperature &middot; space pause &middot; R restart</div></div>"
+_indexOf x xs = default 0 (_l.at (map (\k -> k) (filter (\k -> default 0 (_l.at xs k) == x) (range 0 (len xs)))) 0)
 -- (buttons for the numbers lo to hi, one of them on)
 _segFrom name on lo hi = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
   + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + toString k + "</button>") (range lo (hi + 1))) + "</div>"

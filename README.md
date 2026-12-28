@@ -9,7 +9,7 @@ keeps to its libraries. Pushing to `main` compiles the published ones
 | Demo | Description |
 |------|-------------|
 | **[md](md/)** | Lennard-Jones disks: 1024 disks in a periodic box, stepped by WebGPU compute kernels and drawn live. Up and down arrows heat and cool them. |
-| **[shapes](shapes/)** | Polygons of Lennard-Jones stuff: regular polygons, stars (points and extension) and rectangles (aspect ratio) whose areas attract (or only repel) as Lennard-Jones material does, an edge pair at a time; or, for comparison, the vertex-edge sum of DEM. NVT at a packing fraction or NPT at a pressure, from a panel of parameters. *Not published yet:* it needs milang 0.7.0. |
+| **[shapes](shapes/)** | Polygons of Lennard-Jones stuff: 100 to 2500 regular polygons, stars (points and extension) or rectangles (aspect ratio) whose areas attract (or only repel) as Lennard-Jones material does, an edge pair at a time; or, for comparison, the vertex-edge sum of DEM. NVT at a packing fraction or NPT at a pressure; coloured by orientation, speed, spin or bond order (|&psi;<sub>n</sub>| or its phase); from a panel of parameters, with a frames-a-second trace. |
 
 Games, each a loom program (frames, keys and pointers come in as messages;
 a frame's drawing goes out as an effect):
@@ -23,7 +23,7 @@ md and shapes need a browser with WebGPU; Ring flyer uses WebGPU or WebGL2.
 
 ## Building
 
-You need milang (0.6.4 or newer) and [emscripten](https://emscripten.org)'s
+You need milang (0.7.0 or newer) and [emscripten](https://emscripten.org)'s
 `emcc` on `PATH`.
 
 ```bash
