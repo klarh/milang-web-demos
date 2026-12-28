@@ -22,7 +22,7 @@
 --
 -- Keys: S shape, M model, A attraction on / off, up / down (W / X)
 -- temperature.
-{loom; scene; keys} = import "../deps.mi"
+{loom; scene; keys; events; idiomorph} = import "../deps.mi"
 m = import "std/math"
 _l = import "std/list"
 shader = scene.shader
@@ -447,25 +447,49 @@ _reflex v n0 n1 r =
 skins = [0.38, 0.5]
 meshName sh model = sh.mesh + toString model
 
--- each body where it is, turned; its colour by its turn modulo its
--- symmetry (a hue: bodies lined up alike share it)
-placed v =
+-- each body where it is, turned, its colour (tint) by a colouring: what
+-- the body is (its element), its shape's fold (symmetry)
+placedWith tint v =
   bd = v.inst
   co = m.cos bd.ang
   si = m.sin bd.ang
   p = (x = bd.pos.x + co * v.pos.x - si * v.pos.y; y = bd.pos.y + si * v.pos.x + co * v.pos.y; z = 0.0; w = 1.0)
-  h = bd.ang * float (round (v.color.g * 12.0))
-  (clip = v.proj * (v.view * p); shade = v.color.r \
-  ; tint = (x = 0.55 + 0.45 * m.cos h; y = 0.55 + 0.45 * m.cos (h - 2.0943951); z = 0.55 + 0.45 * m.cos (h + 2.0943951)))
+  (clip = v.proj * (v.view * p); shade = v.color.r; tint = tint bd (float (round (v.color.g * 12.0))))
 painted s = (r = s.tint.x * s.shade; g = s.tint.y * s.shade; b = s.tint.z * s.shade)
 
-bodies = scene.item "" |> scene.unlit |> scene.instances "a" body |> scene.vertex placed |> scene.shaded painted
-viewOf sh model = scene.frame (scene.camera [sh.box / 2.0, sh.box / 2.0, sh.box * 0.52 / 0.57735] [sh.box / 2.0, sh.box / 2.0, 0.0]) \
-  [bodies <- (mesh = meshName sh model)] <- (clear = [0.04, 0.05, 0.08])
+-- the colourings: by turn modulo the shape's symmetry (a hue: bodies lined
+-- up alike share it), by speed (dark blue, slow, to warm yellow, fast), by
+-- spin (blue clockwise, orange anticlockwise), or one colour
+colorings = ["orientation", "speed", "spin", "plain"]
+_byTurn bd fold =
+  h = bd.ang * fold
+  (x = 0.55 + 0.45 * m.cos h; y = 0.55 + 0.45 * m.cos (h - 2.0943951); z = 0.55 + 0.45 * m.cos (h + 2.0943951))
+_bySpeed bd fold =
+  s = m.min (m.sqrt (dot2 bd.vel bd.vel) / 3.0) 1.0
+  (x = 0.12 + 0.88 * m.min (1.6 * s) 1.0; y = 0.18 + 0.72 * s * s; z = 0.7 - 0.55 * s)
+_bySpin bd fold =
+  w = m.max (m.min (bd.omg / 3.0) 1.0) (0.0 - 1.0)
+  a = m.abs w
+  if (w > 0.0) (x = 0.55 + 0.45 * a; y = 0.55 - 0.05 * a; z = 0.55 - 0.45 * a) (x = 0.55 - 0.4 * a; y = 0.55 + 0.05 * a; z = 0.55 + 0.45 * a)
+_plain bd fold = (x = 0.86; y = 0.72; z = 0.5)
+-- (named, so their shaders are compiled with the program)
+placedTurn v = placedWith _byTurn v
+placedSpeed v = placedWith _bySpeed v
+placedSpin v = placedWith _bySpin v
+placedPlain v = placedWith _plain v
+_bodiesBy f = scene.item "" |> scene.unlit |> scene.instances "a" body |> scene.vertex f |> scene.shaded painted
+bodyItems = [_bodiesBy placedTurn, _bodiesBy placedSpeed, _bodiesBy placedSpin, _bodiesBy placedPlain]
+viewOf sh md = scene.frame (scene.camera [sh.box / 2.0, sh.box / 2.0, sh.box * 0.52 / 0.57735] [sh.box / 2.0, sh.box / 2.0, 0.0]) \
+  [default (error "no colouring") (_l.at bodyItems md.color) <- (mesh = meshName sh md.model)] <- (clear = [0.04, 0.05, 0.08])
 
 -- ── The page ────────────────────────────────────────────────────
 
-init = (backend = ""; why = ""; frames = 0; held = keys.empty; temp = startT; meas = startT; shape = 1; model = 0; att = True)
+-- (the model: the backend; frames drawn, steps taken; held keys; the
+-- temperature asked for and measured; the shape, model, attraction,
+-- colouring, steps a frame; paused; frames a second (smoothed); the panel
+-- shown)
+init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
+  ; shape = 1; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True)
 
 paramsOf md =
   sh = shapeAt md.shape
@@ -494,9 +518,11 @@ ran k from out w =
   _ = scene.run w "sh" k (from = (bodies = from; params = "params"; verts = "verts"; nbr = "nbr"); out = "terms"; n = n * kMax * eMax)
   _ = scene.run w "sh" moveK (from = (bodies = from; params = "params"; nbr = "nbr"; terms = "terms"); out = out; n = n)
   Nothing
+-- (steps in pairs, a to b and back, so the bodies end in a)
 stepped md =
   k = default (error "no model") (_l.at termKs md.model)
-  Cons (given md) (_l.flatMap (\i -> [ran k "a" "b", ran k "b" "a"]) (range 0 (steps / 2)))
+  Cons (given md) (_l.flatMap (\i -> [ran k "a" "b", ran k "b" "a"]) (range 0 (_pairs md)))
+_pairs md = if md.paused 0 (md.steps / 2)
 skipped w =
   _ = scene.skip w "sh"
   Nothing
@@ -509,35 +535,96 @@ update md msg = msg.kind ->
   "scene.ready" = loom.withEffects (md <- (backend = msg.data.backend; why = msg.data.error)) \
     (if (msg.data.backend == "webgpu") (restart md) [])
   "key" = _keyed (md <- (held = keys.update md.held msg)) msg
-  "frame" = _framed md
+  "frame" = _framed md msg.data.dt
   "scene.data" = loom.pure (md <- (meas = temperature msg.data.data))
+  "event" = _evented md msg.data
   _ = loom.pure md
 _keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shape + 1) % len shapes))) \
+  (if (keys.pressed msg "KeyR") (_reshaped md) \
   (loom.pure (if (keys.pressed msg "KeyM") (md <- (model = (md.model + 1) % len models)) \
-    (if (keys.pressed msg "KeyA") (md <- (att = not md.att)) md)))
-_reshaped md = loom.withEffects md (if (md.backend == "webgpu") (restart md) [])
+    (if (keys.pressed msg "KeyA") (md <- (att = not md.att)) \
+    (if (keys.pressed msg "KeyC") (md <- (color = (md.color + 1) % len colorings)) \
+    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md))))))
+-- (the panel's controls: name, and the element's value)
+_evented md d = d.name ->
+  "shape" = _reshaped (md <- (shape = _int d.value md.shape))
+  "model" = loom.pure (md <- (model = _int d.value md.model))
+  "att" = loom.pure (md <- (att = d.value == "true"))
+  "color" = loom.pure (md <- (color = _int d.value md.color))
+  "temp" = loom.pure (md <- (temp = _clampT (m.pow 10.0 (_float d.value 0.0))))
+  "steps" = loom.pure (md <- (steps = 2 * _int d.value (md.steps / 2)))
+  "pause" = loom.pure (md <- (paused = not md.paused))
+  "restart" = _reshaped md
+  "panel" = loom.pure (md <- (panel = not md.panel))
+  _ = loom.pure md
+_int s d = default d (toInt s)
+_float s d = default d (toFloat s)
+_reshaped md0 =
+  md = md0 <- (stepsDone = 0)
+  loom.withEffects md (if (md.backend == "webgpu") (restart md) [])
 -- (a frame not drawn is skipped: the page sends the next one when this
--- one is done with)
-_framed md = if (md.backend /= "webgpu") (loom.withEffects md [skipped]) \
-  (_frameWith (md <- (frames = md.frames + 1; temp = _clampT (md.temp * (1.0 + 0.01 * keys.axis md.held ["ArrowDown", "KeyX"] ["ArrowUp", "KeyW"])))))
+-- one is done with; frames a second, smoothed over about half a second)
+_framed md dt = if (md.backend /= "webgpu") (loom.withEffects md [skipped]) \
+  (_frameWith (md <- (frames = md.frames + 1; stepsDone = md.stepsDone + 2 * _pairs md; fps = _smoothed md.fps dt \
+    ; temp = _clampT (md.temp * (1.0 + 0.01 * keys.axis md.held ["ArrowDown", "KeyX"] ["ArrowUp", "KeyW"])))))
+_smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0.93 * fps + 0.07 / dt))
 _clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
-_frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf (shapeAt md.shape) md.model)] (if (md.frames % 30 == 1) [readA] [])))
+_frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf (shapeAt md.shape) md)] (if (md.frames % 30 == 1) [readA] [])))
 
 -- (the temperature of the bodies' motion, 2D, from their velocities)
 temperature data = if (len data == 0) 0.0 (sum (map (\d -> d.vel.x * d.vel.x + d.vel.y * d.vel.y) data) / (2.0 * float (len data)))
 
-view md =
-  status = if (md.backend == "") "starting..." \
-    (if (md.backend /= "webgpu") ("this needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why) \
-     (toString n + " " + (shapeAt md.shape).name + " &middot; " + (default "" (_l.at models md.model)) \
-      + " &middot; " + (if md.att "attractive" "repulsive") + " &middot; T = " + _fixed md.temp + " (measured " + _fixed md.meas + ")"))
-  "<div style=\"font:15px Georgia,serif;color:#cde;background:#0a0d14;text-align:center;padding:6px\"><b>Polygons of Lennard-Jones stuff</b> &middot; " \
-    + status + "<div style=\"font:12px sans-serif;color:#89a;margin-top:3px\">S shape &middot; M model &middot; A attraction &middot; up / down (W / X) temperature</div></div>"
+-- ── The panel ───────────────────────────────────────────────────
+
+-- the view: the parameters' panel, over the canvas's right side (hidden,
+-- a button to show it)
+view md = _style + (if md.panel (_panel md) _shown)
+_style = "<style>body{background:#0a0d14;margin:0}canvas#sh{margin:0 auto}" \
+  + "#panel{position:fixed;top:12px;right:12px;width:250px;max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box;padding:12px 14px;" \
+  + "background:rgba(14,18,28,.82);backdrop-filter:blur(6px);border:1px solid rgba(140,160,200,.18);border-radius:10px;" \
+  + "font:13px/1.35 system-ui,sans-serif;color:#cdd6e4}" \
+  + "#panel h1{font:600 14px system-ui,sans-serif;margin:0 0 2px;color:#e8eef8}#panel .sub{font-size:11px;color:#7d8aa0;margin-bottom:8px}" \
+  + "#panel h2{font:600 10px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#7d8aa0;margin:12px 0 5px}" \
+  + "#panel .seg{display:flex;flex-wrap:wrap;gap:4px}#panel button{font:12px system-ui,sans-serif;color:#cdd6e4;background:rgba(255,255,255,.06);" \
+  + "border:1px solid rgba(140,160,200,.2);border-radius:6px;padding:3px 8px;cursor:pointer}#panel button:hover{background:rgba(255,255,255,.12)}" \
+  + "#panel button.on{background:#d9b26a;color:#14171f;border-color:#d9b26a}#panel input[type=range]{width:100%;accent-color:#d9b26a}" \
+  + "#panel .row{display:flex;justify-content:space-between;align-items:baseline}#panel .num{font-variant-numeric:tabular-nums;color:#e8eef8}" \
+  + "#panel .stats{display:grid;grid-template-columns:auto auto;gap:2px 10px;font-variant-numeric:tabular-nums}#panel .stats span:nth-child(odd){color:#7d8aa0}" \
+  + "#panel .keys{font-size:11px;color:#6d7890;margin-top:10px}#panel label{cursor:pointer}" \
+  + "#show{position:fixed;top:12px;right:12px;font:12px system-ui,sans-serif;color:#cdd6e4;background:rgba(14,18,28,.82);" \
+  + "border:1px solid rgba(140,160,200,.25);border-radius:8px;padding:5px 10px;cursor:pointer}</style>"
+_shown = "<button id=\"show\" data-on-click=\"panel\">parameters</button>"
+_panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones stuff</h1>" \
+  + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
+  + "<div class=\"sub\">" + toString n + " bodies whose areas interact as Lennard-Jones material</div>" \
+  + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
+  + "<h2>Shape</h2>" + _seg "shape" md.shape (map (\sh -> sh.name) shapes) \
+  + "<h2>Interaction</h2>" + _seg "model" md.model ["area", "DEM (vertex-edge)"] \
+  + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
+  + "> attraction (LJ; off: WCA, repulsive only)</label></div>" \
+  + "<h2>Colour by</h2>" + _seg "color" md.color colorings \
+  + "<h2>Temperature</h2><div class=\"row\"><span>set <span class=\"num\">" + _fixed md.temp + "</span></span>" \
+  + "<span>measured <span class=\"num\">" + _fixed md.meas + "</span></span></div>" \
+  + "<input type=\"range\" id=\"temp\" data-on-input=\"temp\" min=\"-1.7\" max=\"0.7\" step=\"0.01\" value=\"" + toString (_log10 md.temp) + "\">" \
+  + "<h2>Steps a frame</h2><div class=\"row\"><span class=\"num\">" + toString md.steps + "</span></div>" \
+  + "<input type=\"range\" id=\"steps\" data-on-input=\"steps\" min=\"1\" max=\"32\" step=\"1\" value=\"" + toString (md.steps / 2) + "\">" \
+  + "<div class=\"seg\" style=\"margin-top:8px\"><button id=\"pause\" data-on-click=\"pause\"" + (if md.paused " class=\"on\"" "") + ">" \
+  + (if md.paused "paused" "pause") + "</button><button id=\"restart\" data-on-click=\"restart\">restart</button></div>" \
+  + "<h2>Performance</h2><div class=\"stats\"><span>frames / s</span><span class=\"num\">" + _fixed1 md.fps + "</span>" \
+  + "<span>steps / s</span><span class=\"num\">" + toString (round (md.fps * float (2 * _pairs md))) + "</span>" \
+  + "<span>step</span><span class=\"num\">" + toString md.stepsDone + "</span>" \
+  + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span></div>" \
+  + "<div class=\"keys\">keys: S shape &middot; M model &middot; A attraction &middot; C colour &middot; up / down (W / X) temperature &middot; space pause &middot; R restart</div></div>"
+-- (buttons, one of which is on: each sends name with its index)
+_seg name on labels = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
+  + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + default "" (_l.at labels k) + "</button>") (range 0 (len labels))) + "</div>"
+_log10 t = float (round (m.log t / 2.302585093 * 100.0)) / 100.0
 _fixed x = toString (float (round (x * 100.0)) / 100.0)
+_fixed1 x = toString (float (round (x * 10.0)) / 10.0)
 
 main world =
   _ = scene.open world (id = "sh"; width = 640; height = 640; backend = "webgpu")
   _ = map (\sh -> map (\k -> scene.mesh world "sh" (meshName sh k) (roundedMesh sh (default 0.5 (_l.at skins k)))) [0, 1]) shapes
   _ = scene.frames world "sh" "frame"
   _ = keys.listen world "keys"
-  loom.run world (init = loom.pure init; update = update; view = view)
+  loom.run world (init = loom.pure init; update = update; view = view; render = idiomorph.morph)
