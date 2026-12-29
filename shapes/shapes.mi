@@ -775,8 +775,8 @@ _frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing 
 -- att, color, order (bond order), outline, bg, ens, phi (NVT) or P (NPT),
 -- T, steps)
 queryOf md = _l.flatMap (\p -> p) [_q "shape" (default "" (_l.at kinds md.shape)) "polygon" \
-  , if (md.shape == 2) [] (_q "points" (toString md.points) "4"), if (md.shape /= 1) [] (_q "ext" (_fixed md.ext) "1.0") \
-  , if (md.shape /= 2) [] (_q "aspect" (_fixed md.aspect) "3.0"), _q "n" (toString md.count) (toString startCount) \
+  , if (md.shape == 2) [] (_q "points" (toString md.points) "4"), if (md.shape /= 1) [] (_q "ext" (_fixed md.ext) (_fixed 1.0)) \
+  , if (md.shape /= 2) [] (_q "aspect" (_fixed md.aspect) (_fixed 3.0)), _q "n" (toString md.count) (toString startCount) \
   , _q "model" (default "" (_l.at _modelKeys md.model)) "area", _q "att" (if md.att "1" "0") "1" \
   , _q "color" (default "" (_l.at _colorKeys md.color)) "orientation", if (md.color < 4) [] (_q "order" (toString md.order) "6") \
   , _q "outline" (if md.outline "1" "0") "1", _q "bg" (default "" (_l.at _bgKeys md.bg)) "light" \
