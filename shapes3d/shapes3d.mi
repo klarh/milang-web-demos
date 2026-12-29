@@ -1,0 +1,730 @@
+-- Polyhedra of Lennard-Jones points: shaped bodies in 3D molecular
+-- dynamics. Platonic and Archimedean solids (and some prisms and a
+-- pyramid) in a periodic box, stepped on the GPU by mdlib (BAOAB Langevin
+-- dynamics; rotations by NO_SQUISH, each body in its principal frame with
+-- its three principal moments; cell and neighbour lists), at a packing
+-- fraction (NVT) or a pressure (NPT). A pair of bodies feels DEM
+-- (Spellings et al. 2016, in 3D): Lennard-Jones (sigma = epsilon = 1) of
+-- the distance from each vertex of one to each face of the other, both
+-- ways, and between each pair of their edges; cut at 2.5 and shifted, or
+-- WCA. Mass is volume (density 1), and each moment of inertia that
+-- density's.
+--
+-- Drawn as spheropolyhedra (the core rounded by DEM's skin, as plato
+-- draws them), or as spheres of a chosen radius; opaque, or additively
+-- (each body a faint colour added to what is behind it, as plato's
+-- additive rendering: the density seen through the crystal).
+--
+--   milang compile --target web shapes3d.mi -o shapes3d.html
+--
+-- Drag to turn the view. Keys: space pause, R restart, A attraction,
+-- V view (rounded, spheres), D additive, C colouring.
+{loom; scene; keys; idiomorph; address} = import "../deps.mi"
+mdl = import "../mdlib/mdlib.mi"
+{solids} = import "solids.mi"
+m = import "std/math"
+_l = import "std/list"
+shader = scene.shader
+{(+); (-); (*); (/)} = scene.ops
+
+-- ── The system ──────────────────────────────────────────────────
+
+counts = [64, 216, 512, 1000, 1728, 4096]
+startCount = 512
+steps = 8
+dt = 0.004
+gamma = 0.5
+startT = 1.0
+phi = 0.3
+-- (DEM's skin: half of LJ's 2^(1/6), as the bodies are drawn and the
+-- packing fraction counts them)
+skin = 0.5612310
+wcaCut = 1.122462
+listSkin = 0.4
+
+-- ── On the GPU ──────────────────────────────────────────────────
+
+-- (the model's one buffer, geo (WebGPU's kernels get 8 storage buffers:
+-- mdlib's take 6), of vec4s: at k < 4, kind k's poly (its first face and
+-- how many, first edge and how many); at 4, att (1 with attraction),
+-- rcut, nvMax and neMax (the most vertices and edges of a kind: a pair's
+-- terms are nvMax + neMax); at 5, where the faces, edges and face indices
+-- start; from 8, the kinds' vertices (body frame: xyz), each kind's after
+-- the others'. Then the faces, two each (n: the outward normal, w its
+-- plane's offset n . x; then s c: where its vertices' indices start, how
+-- many, counterclockwise seen from outside), the edges (vertices a b) and
+-- the face indices (x).)
+termIns = concat mdl.termIns [shader.field "geo" (shader.vec 4)]
+vBase = 8
+_ix x = mdl.floorInt (x + 0.5)
+spOf b =
+  g = b.geo 4
+  o = b.geo 5
+  (att = g.x; rcut = g.y; nvMax = _ix g.z; neMax = _ix g.w; fOff = _ix o.x; eOff = _ix o.y; iOff = _ix o.z)
+vertOf b v = xyz (b.geo (vBase + v))
+faceOf b sp fi =
+  n = b.geo (sp.fOff + 2 * fi)
+  sc = b.geo (sp.fOff + 2 * fi + 1)
+  (n = n; s = _ix sc.x; c = _ix sc.y)
+fidxOf b sp i = _ix (b.geo (sp.iOff + i)).x
+edgeOf b sp e =
+  g = b.geo (sp.eOff + e)
+  (a = _ix g.x; b = _ix g.y)
+polyOf b k =
+  g = b.geo k
+  (f0 = _ix g.x; nf = _ix g.y; e0 = _ix g.z; ne = _ix g.w)
+-- (each body as drawn, in the view's frame (the scene turned by the view's
+-- quaternion about the box's centre; the camera fixed): pos (xyz; w its
+-- kind), q, its turn in that frame, and col (x its speed as its energy
+-- has it, v sqrt m; y its spin, |omega| sqrt (I / 2) averaged; z w its z
+-- axis's x and y in the box's frame, for colouring by orientation: the
+-- view turning leaves colours be))
+drawn = shader.struct "Drawn" [shader.field "pos" (shader.vec 4), shader.field "q" (shader.vec 4), shader.field "col" (shader.vec 4)]
+drawIns = [shader.field "params" mdl.params, shader.field "state" mdl.state, shader.field "bodies" mdl.body, shader.field "kinds" mdl.kind \
+  , shader.field "base" mdl.size, shader.field "cam" (shader.vec 4)]
+
+v3 x y z = (x = x; y = y; z = z)
+xyz v = (x = v.x; y = v.y; z = v.z)
+zero3 = v3 0.0 0.0 0.0
+zero4 = (x = 0.0; y = 0.0; z = 0.0; w = 0.0)
+dot3 a b = a.x * b.x + a.y * b.y + a.z * b.z
+cross3 a b = v3 (a.y * b.z - a.z * b.y) (a.z * b.x - a.x * b.z) (a.x * b.y - a.y * b.x)
+sc3 v k = v3 (v.x * k) (v.y * k) (v.z * k)
+add4 a b = (x = a.x + b.x; y = a.y + b.y; z = a.z + b.z; w = a.w + b.w)
+clamp01 x = if (x < 0.0) 0.0 (if (x > 1.0) 1.0 x)
+
+-- (Lennard-Jones's -dU/dr (x) and U (y), shifted to 0 at rcut, held
+-- linear below 0.85 (LJ is 17.5 there: bodies put closer are pushed out at
+-- 320, not thrown); none at rcut or beyond)
+ljFU sp r =
+  rr = if (r < 0.85) 0.85 r
+  s2 = 1.0 / (rr * rr)
+  s6 = s2 * s2 * s2
+  c2 = 1.0 / (sp.rcut * sp.rcut)
+  c6 = c2 * c2 * c2
+  f = 24.0 * s6 * (2.0 * s6 - 1.0) / rr
+  u = 4.0 * (s6 * s6 - s6) - 4.0 * (c6 * c6 - c6) + f * (rr - r)
+  if (r >= sp.rcut) (x = 0.0; y = 0.0) (x = f; y = u)
+-- (the force (xyz) on the point p of a pair p, q at distance r, and its
+-- energy (w))
+pushOf sp p q =
+  dv = p - q
+  r = m.max (m.sqrt (dot3 dv dv)) 0.000001
+  fu = ljFU sp r
+  (x = dv.x * fu.x / r; y = dv.y * fu.x / r; z = dv.z * fu.x / r; w = fu.y)
+
+-- point p (in face fi's body's frame) against the face: its nearest point
+-- (p's foot on the face's plane if within the face, else the nearest
+-- point of its edges), the push on p and the energy; nothing where p is
+-- as far as rcut in front of the plane
+faceTerm b sp p fi =
+  fc = faceOf b sp fi
+  n = xyz fc.n
+  h = dot3 n p - fc.n.w
+  x = p - sc3 n h
+  -- (around the face: whether x is inside each edge so far (1, else 0); the nearest point
+  -- of the edges to p so far, w its distance squared)
+  go k ins best =
+    a = vertOf b (fidxOf b sp (fc.s + k))
+    e = vertOf b (fidxOf b sp (fc.s + (if (k + 1 >= fc.c) 0 (k + 1))))
+    ab = e - a
+    t = clamp01 (dot3 (p - a) ab / dot3 ab ab)
+    q = a + sc3 ab t
+    dq = p - q
+    dd = dot3 dq dq
+    inside = if (dot3 (cross3 ab (x - a)) n >= 0.0) ins 0.0
+    nb = if (dd < best.w) (x = q.x; y = q.y; z = q.z; w = dd) best
+    if (k >= fc.c) (x = ins; y = best.x; z = best.y; w = best.z) (go (k + 1) inside nb)
+  far = h >= sp.rcut
+  r = if far (x = 1.0; y = 0.0; z = 0.0; w = 0.0) (go 0 1.0 (x = 0.0; y = 0.0; z = 0.0; w = 1.0e30))
+  q = if (r.x > 0.5) x (v3 r.y r.z r.w)
+  if far zero4 (pushOf sp p q)
+
+-- vertex c of body i (kind ki; turned qi) against each face of j (its
+-- poly pj; turned qj; its centre at d from i's): i's force, torque and the
+-- energy. In j's frame, where its faces are; the forces are along the
+-- line from each nearest point, so the torque is the vertex's arm.
+vertexFaces b sp qi qj d ki pj c =
+  v = vertOf b (ki.v0 + c)
+  pw = mdl.rotate qi v
+  p = mdl.unrotate qj (pw - d)
+  go k acc = if (k >= pj.nf) acc (go (k + 1) (add4 acc (faceTerm b sp p (pj.f0 + k))))
+  a = go 0 zero4
+  f = mdl.rotate qj (xyz a)
+  (f = f; t = cross3 pw f; u = a.w)
+-- vertex c of j (kind kj) against each face of i (poly pi): in i's frame;
+-- i's force opposite the vertex's, its torque about its centre (the
+-- vertex's arm, the force being along the line from the nearest point)
+facesVertex b sp qi qj d kj pi c =
+  v = vertOf b (kj.v0 + c)
+  p = mdl.unrotate qi (d + mdl.rotate qj v)
+  go k acc = if (k >= pi.nf) acc (go (k + 1) (add4 acc (faceTerm b sp p (pi.f0 + k))))
+  a = go 0 zero4
+  f = mdl.rotate qi (sc3 (xyz a) (0.0 - 1.0))
+  pw = mdl.rotate qi p
+  (f = f; t = cross3 pw f; u = a.w)
+
+-- the nearest points of segments p1 q1 and p2 q2 (Ericson's): the first's
+-- (xyz) and the second's
+segPair p1 q1 p2 q2 =
+  d1 = q1 - p1
+  d2 = q2 - p2
+  r = p1 - p2
+  a = dot3 d1 d1
+  e = dot3 d2 d2
+  f = dot3 d2 r
+  c = dot3 d1 r
+  bb = dot3 d1 d2
+  den = a * e - bb * bb
+  s0 = if (den > 0.000001 * a * e) (clamp01 ((bb * f - c * e) / den)) 0.0
+  t0 = (bb * s0 + f) / e
+  s = if (t0 < 0.0) (clamp01 ((0.0 - c) / a)) (if (t0 > 1.0) (clamp01 ((bb - c) / a)) s0)
+  t = clamp01 t0
+  (one = p1 + sc3 d1 s; two = p2 + sc3 d2 t)
+-- edge e of body i (its poly pi) against each edge of j (pj): in j's
+-- frame; i's force, its torque about its centre, the energy
+edgeEdges b sp qi qj d pi pj e =
+  ed = edgeOf b sp (pi.e0 + e)
+  ci = mdl.unrotate qj (sc3 d (0.0 - 1.0))
+  a0 = ci + mdl.unrotate qj (mdl.rotate qi (vertOf b ed.a))
+  a1 = ci + mdl.unrotate qj (mdl.rotate qi (vertOf b ed.b))
+  go k acc =
+    ej = edgeOf b sp (pj.e0 + k)
+    pr = segPair a0 a1 (vertOf b ej.a) (vertOf b ej.b)
+    pu = pushOf sp pr.one pr.two
+    tq = cross3 (pr.one - ci) (xyz pu)
+    nacc = (f = add4 acc.f pu; t = acc.t + tq)
+    if (k >= pj.ne) acc (go (k + 1) nacc)
+  a = go 0 (f = zero4; t = zero3)
+  (f = mdl.rotate qj (xyz a.f); t = mdl.rotate qj a.t; u = a.f.w)
+
+-- term c of body me's pair with o (o's centre at me's + d), for mdlib's
+-- termOf: c < nvMax, vertex c of each against the other's faces; the
+-- rest, edge c - nvMax of me's against o's edges (past a kind's vertices
+-- or edges, nothing)
+demModel b pr me o d c =
+  sp = spOf b
+  ki = b.kinds me.kind
+  kj = b.kinds o.kind
+  pi = polyOf b me.kind
+  pj = polyOf b o.kind
+  if (c < sp.nvMax) (_vf b sp me o d ki kj pi pj c) (_ee b sp me o d pi pj (c - sp.nvMax))
+_none = (f = zero3; t = zero3; u = 0.0)
+_vf b sp me o d ki kj pi pj c =
+  one = if (c < ki.nv) (vertexFaces b sp me.q o.q d ki pj c) _none
+  two = if (c < kj.nv) (facesVertex b sp me.q o.q d kj pi c) _none
+  (f = one.f + two.f; t = one.t + two.t; u = one.u + two.u)
+_ee b sp me o d pi pj e = if (e < pi.ne) (edgeEdges b sp me.q o.q d pi pj e) _none
+
+-- body i (from base: its kind's first) as drawn
+viewOfBody i0 b =
+  st = b.state 0
+  i = (b.base 0).n + i0
+  me = b.bodies i
+  kd = b.kinds me.kind
+  mi = kd.inertia
+  l = mdl.bodyL me.q me.p
+  -- (|omega| sqrt (I / 2), as each axis's energy has it, over the three)
+  rot = m.sqrt ((if (mi.x > 0.0) (l.x * l.x / mi.x) 0.0) + (if (mi.y > 0.0) (l.y * l.y / mi.y) 0.0) + (if (mi.z > 0.0) (l.z * l.z / mi.z) 0.0)) / 1.7320508
+  v = xyz me.vel
+  rq = b.cam 0
+  h = 0.5 * st.box
+  p = mdl.rotate rq (v3 (me.pos.x - h) (me.pos.y - h) (me.pos.z - h))
+  a = mdl.rotate me.q (v3 0.0 0.0 1.0)
+  (pos = (x = p.x; y = p.y; z = p.z; w = float me.kind); q = mdl.qmul rq me.q; col = (x = m.sqrt (mi.w * dot3 v v / 3.0); y = rot; z = a.x; w = a.y))
+
+-- (named, so the kernels are compiled with the program)
+demTerms t b = mdl.termOf demModel t b
+termK = scene.labelled "terms" (scene.kernel termIns demTerms)
+viewK = scene.labelled "view" (scene.kernel drawIns viewOfBody)
+
+-- ── The shapes, on the CPU ──────────────────────────────────────
+
+-- (a solid's key in the address: its name with dashes)
+keyOf name = join "-" (split name " ")
+solidAt k = default (error "no solid") (_l.at solids k)
+_p v = v3 (default 0.0 (_l.at v 0)) (default 0.0 (_l.at v 1)) (default 0.0 (_l.at v 2))
+_at xs k = default (v3 0.0 0.0 0.0) (_l.at xs k)
+_norm v = sc3 v (1.0 / m.sqrt (dot3 v v))
+-- the shape solid k makes at scale s (lengths times s): its vertices,
+-- faces' normals and offsets, mass (its volume: density 1), principal
+-- moments (that mass's), circumradius, volume rounded by the skin
+-- (Steiner: V + A r + M r^2 + 4/3 pi r^3), and the lattice's spacing
+shapeOf k s =
+  sol = solidAt k
+  vs = map (\v -> sc3 (_p v) s) sol.verts
+  ns = map (\f -> _norm (cross3 (_at vs (default 0 (_l.at f 1)) - _at vs (default 0 (_l.at f 0))) (_at vs (default 0 (_l.at f 2)) - _at vs (default 0 (_l.at f 0))))) sol.faces
+  vol = 8.0 * s * s * s
+  mo = map (\x -> x * vol * s * s) sol.moments
+  circ = sol.circ * s
+  (name = sol.name; verts = vs; faces = sol.faces; edges = sol.edges; rings = sol.rings; normals = ns \
+  ; offsets = map (\k -> dot3 (_at ns k) (_at vs (default 0 (_l.at (default [] (_l.at sol.faces k)) 0)))) (range 0 (len sol.faces)) \
+  ; nv = len vs; nf = len sol.faces; ne = len sol.edges; mass = vol; moments = mo; circ = circ \
+  ; rounded = vol + sol.area * s * s * skin + sol.meanc * s * skin * skin + 4.18879020 * skin * skin * skin; spacing = 2.0 * circ + 1.3)
+
+-- a spheropolyhedron's mesh: the core grown by r (as plato draws them):
+-- each face moved out along its normal; each edge a strip of a cylinder,
+-- its normal turning from one face's to the other's; each vertex a patch
+-- of a sphere, a fan between its faces' normals (arcs subdivided)
+arcs = 4
+roundedMesh sh r =
+  parts = concat (map (\k -> _facePart sh r k) (range 0 sh.nf)) (concat (map (\e -> _edgePart sh r e) sh.edges) (map (\k -> _vertexPart sh r k) (range 0 sh.nv)))
+  _joined parts
+-- (parts: positions, normals (v3 each), local indices; joined with
+-- their indices offset)
+_joined parts =
+  offs = _prefix (map (\p -> len p.ps) parts)
+  ps = _l.flatMap (\p -> _l.flatMap (\v -> [v.x, v.y, v.z]) p.ps) parts
+  ns = _l.flatMap (\p -> _l.flatMap (\v -> [v.x, v.y, v.z]) p.ns) parts
+  ix = _l.flatMap (\k -> map (\i -> i + default 0 (_l.at offs k)) (default [] (_l.at (map (\p -> p.ix) parts) k))) (range 0 (len parts))
+  scene.meshOf ps ns [] ix
+_prefix xs = _prefixFrom xs 0
+_prefixFrom xs a = if (len xs == 0) [] (Cons a (_prefixFrom (_l.drop 1 xs) (a + default 0 (_l.at xs 0))))
+_facePart sh r k =
+  f = default [] (_l.at sh.faces k)
+  n = _at sh.normals k
+  (ps = map (\i -> _at sh.verts i + sc3 n r) f; ns = map (\i -> n) f; ix = _l.flatMap (\j -> [0, j, j + 1]) (range 1 (len f - 1)))
+_edgePart sh r e =
+  a = _at sh.verts (default 0 (_l.at e 0))
+  b = _at sh.verts (default 0 (_l.at e 1))
+  n0 = _at sh.normals (default 0 (_l.at e 2))
+  n1 = _at sh.normals (default 0 (_l.at e 3))
+  ns = map (\j -> _norm (sc3 n0 (1.0 - float j / float arcs) + sc3 n1 (float j / float arcs))) (range 0 (arcs + 1))
+  (ps = concat (map (\n -> a + sc3 n r) ns) (map (\n -> b + sc3 n r) ns); ns = concat ns ns \
+  ; ix = _l.flatMap (\j -> [j, j + 1, arcs + 1 + j, j + 1, arcs + 2 + j, arcs + 1 + j]) (range 0 arcs))
+_vertexPart sh r k =
+  v = _at sh.verts k
+  ring = default [] (_l.at sh.rings k)
+  m0 = len ring
+  rn = map (\f -> _at sh.normals f) ring
+  nc = _norm (fold (\a n -> a + n) zero3 rn)
+  arc j = _l.flatMap (\t -> [_norm (sc3 (_at rn j) (1.0 - float t / float arcs) + sc3 (_at rn ((j + 1) % m0)) (float t / float arcs))]) (range 0 arcs)
+  ns = Cons nc (_l.flatMap arc (range 0 m0))
+  nb = m0 * arcs
+  (ps = map (\n -> v + sc3 n r) ns; ns = ns; ix = _l.flatMap (\j -> [0, 1 + j, 1 + (j + 1) % nb]) (range 0 nb))
+
+-- ── Drawing ─────────────────────────────────────────────────────
+
+-- each body where it is, turned: its mesh's points turned by q and moved
+-- to its centre; its tint by a colouring
+placedWith tint v =
+  bd = v.inst
+  p = xyz bd.pos + mdl.rotate bd.q v.pos
+  (clip = v.proj * (v.view * (x = p.x; y = p.y; z = p.z; w = 1.0)); pos = p; normal = mdl.rotate bd.q v.normal; tint = tint bd)
+-- the colourings: one colour; by component; by turn (the body's z axis,
+-- its components' sizes as red, green, blue: bodies turned alike share a
+-- colour); by speed; by spin
+colorings = ["plain", "component", "orientation", "speed", "spin"]
+_colorKeys = ["plain", "component", "orientation", "speed", "spin"]
+_plain bd = (x = 0.86; y = 0.64; z = 0.3)
+_byKind bd =
+  k = bd.pos.w
+  if (k < 0.5) (x = 0.88; y = 0.64; z = 0.26) (if (k < 1.5) (x = 0.22; y = 0.62; z = 0.72) (if (k < 2.5) (x = 0.84; y = 0.36; z = 0.46) (x = 0.52; y = 0.46; z = 0.82)))
+_byTurn bd =
+  a = v3 bd.col.z bd.col.w (m.sqrt (m.max 0.0 (1.0 - bd.col.z * bd.col.z - bd.col.w * bd.col.w)))
+  (x = 0.15 + 0.85 * m.abs a.x; y = 0.15 + 0.85 * m.abs a.y; z = 0.15 + 0.85 * m.abs a.z)
+_bySpeed bd =
+  s = m.min (bd.col.x / 2.5) 1.0
+  (x = 0.12 + 0.88 * m.min (1.6 * s) 1.0; y = 0.18 + 0.72 * s * s; z = 0.7 - 0.55 * s)
+_bySpin bd =
+  s = m.min (bd.col.y / 2.5) 1.0
+  (x = 0.2 + 0.8 * s; y = 0.3 + 0.3 * s; z = 0.75 - 0.5 * s)
+-- (opaque: lit; additive: the tint, times the item's colour (its
+-- strength), unlit)
+litBy s = scene.lit s (r = s.tint.x; g = s.tint.y; b = s.tint.z)
+addBy s = (r = s.tint.x * s.color.r; g = s.tint.y * s.color.g; b = s.tint.z * s.color.b; a = 1.0)
+placedPlain v = placedWith _plain v
+placedKind v = placedWith _byKind v
+placedTurn v = placedWith _byTurn v
+placedSpeed v = placedWith _bySpeed v
+placedSpin v = placedWith _bySpin v
+_bodiesBy f p = scene.item "" |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded p
+-- (by colouring, then opaque or additive)
+bodyItems = [_bodiesBy placedPlain litBy, _bodiesBy placedPlain addBy, _bodiesBy placedKind litBy, _bodiesBy placedKind addBy \
+  , _bodiesBy placedTurn litBy, _bodiesBy placedTurn addBy, _bodiesBy placedSpeed litBy, _bodiesBy placedSpeed addBy \
+  , _bodiesBy placedSpin litBy, _bodiesBy placedSpin addBy]
+meshName k mode = (if (mode == 0) "rounded" "ball") + toString k
+-- (the camera fixed, looking down -z at the box's centre (the scene's
+-- origin: the view kernel turns the bodies about it), back by zoom times
+-- the box; the light fixed with it)
+viewOf md =
+  cam = (scene.camera [0.0, 0.0, md.zoom * md.box] [0.0, 0.0, 0.0]) <- (near = 0.05 * md.box; far = 10.0 * md.box)
+  fr = scene.frame cam (map (\k -> _itemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))
+  if md.additive (fr <- (clear = [0.0, 0.0, 0.0]; blend = "add")) (fr <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg)))
+_itemOf md k =
+  it = default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.additive 1 0)))
+  g = md.glow
+  it <- (mesh = meshName k md.mode; inst = it.inst <- (name = "view" + toString k); color = [g, g, g, 1.0])
+backgrounds = [[0.04, 0.05, 0.08], [0.93, 0.93, 0.91]]
+backgroundNames = ["dark", "light"]
+_bgCss md = if (md.bg == 1 && not md.additive) "#edede8" "#0a0d14"
+
+-- ── The page ────────────────────────────────────────────────────
+
+-- (the model: the backend; frames, steps; held keys; the temperature
+-- asked for and measured; the components (solid, scale, ratio: one, for
+-- now), their shapes; attraction; the view: mode (0 rounded, 1 spheres),
+-- the spheres' radius, additive and its glow, colouring, background, the
+-- view's turn (a quaternion, x y z w: the scene's, the camera fixed),
+-- zoom, and a drag; the box as last read; steps a
+-- frame, paused; the ensemble; readings)
+comp solid = (solid = solid; scale = 1.0; ratio = 1.0)
+init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT; measRot = startT \
+  ; comps = [comp 1]; ncomp = 1; shs = [shapeOf 1 1.0]; count = startCount; att = False; mode = 0; radius = 1.0; additive = False; glow = 0.12 \
+  ; color = 0; bg = 0; rot = startRot; zoom = 1.9; drag = Nothing; box = 0.0; steps = steps; paused = False; gamma = gamma \
+  ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; measU = 0.0; pairsIn = 0.0; missed = 0.0 \
+  ; since = 0; every = 2; readSince = 1; missed0 = 0.0; fps = 0.0; fpsHist = []; panel = True \
+  ; addressed = False; link = ""; copied = ""; times = []; timed = True)
+_comp md k = default (comp 1) (_l.at md.comps k)
+_shOf md k = default (shapeOf 1 1.0) (_l.at md.shs k)
+_active md = range 0 md.ncomp
+_cum md =
+  ws = map (\k -> (_comp md k).ratio) (_active md)
+  tot = sum ws
+  map (\k -> round (float md.count * sum (_l.take k ws) / tot)) (range 0 (md.ncomp + 1))
+_startOf md k = if (k < md.ncomp) (default 0 (_l.at (_cum md) k)) md.count
+_nOf md k = _startOf md (k + 1) - _startOf md k
+withShapes md = md <- (shs = map (\k -> _shapeFor (_comp md k)) (_active md))
+_shapeFor c = shapeOf c.solid c.scale
+volTot md = sum (map (\k -> float (_nOf md k) * (_shOf md k).rounded) (_active md))
+boxFor md f = m.pow (volTot md / f) (1.0 / 3.0)
+_most md f = fold (\a sh -> m.max a (f sh)) 0.0 md.shs
+_nvMax md = fold (\a sh -> m.max a sh.nv) 0 md.shs
+_neMax md = fold (\a sh -> m.max a sh.ne) 0 md.shs
+_leastVol md = fold (\a sh -> m.min a sh.rounded) 1.0e9 md.shs
+sideOf c = _sideFrom c 1
+_sideFrom c k = if (k * k * k >= c) k (_sideFrom c (k + 1))
+
+-- the system's settings, for mdlib (md.plan): DEM's reach beyond the
+-- circumradii (LJ's cut), the neighbours' radius; kMax, as many of the
+-- smallest bodies as fit within that at a packing fraction of 0.7, and
+-- some
+sysOf md =
+  rcut = if md.att 2.5 wcaCut
+  reach = rcut + 0.1
+  rlist = 2.0 * _most md (\sh -> sh.circ) + reach + listSkin
+  bt = boxFor md md.phi
+  sd = sideOf md.count
+  kMax = mdl.clampI (round (4.18879020 * rlist * rlist * rlist * 0.7 / _leastVol md * 1.15) + 4) 16 160
+  mdl.plan (id = "s3"; count = md.count; dim = 3; kMax = kMax; nterm = _nvMax md + _neMax md; rlist = rlist \
+    ; start = m.max bt (float sd * _most md (\sh -> sh.spacing)); side = sd; reach = reach; boxT = bt; rcut = rcut)
+paramsOf md sys = (dt = dt; temp = md.temp; gamma = md.gamma; ens = md.ens; pset = md.pset; boxT = sys.boxT; count = sys.count; kMax = sys.kMax \
+  ; nterm = sys.nterm; dim = 3; reach = sys.reach; width = 0.0; rlist = sys.rlist; skin = listSkin; nc = sys.nc; start = sys.start \
+  ; side = sys.side; stride = _coprime sys.count (round (0.618 * float sys.count)); c1 = _startOf md 1; c2 = _startOf md 2; c3 = _startOf md 3 \
+  ; seed = 0.123; jump = 1.0)
+_coprime n k = if (_gcd n k == 1) k (_coprime n (k + 1))
+_gcd a b = if (b == 0) a (_gcd b (a % b))
+-- (the kinds: their masses (volumes) and principal moments, vertices
+-- after the others')
+kindsOf md = map (\k -> _kindOf md k) (_active md)
+_kindOf md k =
+  sh = _shOf md k
+  (inertia = (x = default 0.0 (_l.at sh.moments 0); y = default 0.0 (_l.at sh.moments 1); z = default 0.0 (_l.at sh.moments 2); w = sh.mass) \
+  ; geo = (x = sh.circ; y = sh.rounded; z = 0.0; w = 0.0); v0 = _sumTo md k (\sh -> sh.nv); nv = sh.nv)
+_sumTo md k f = sum (map (\j -> f (_shOf md j)) (range 0 k))
+
+-- (the model's buffer, geo (see termIns), and each kind's first body,
+-- and meshes)
+shaped md w =
+  ks = _active md
+  _ = scene.buffer w "s3" "geo" (shader.vec 4) (geoOf md (sysOf md))
+  _ = map (\k -> scene.buffer w "s3" ("vbase" + toString k) mdl.size [(n = _startOf md k; pad = 0)]) ks
+  _ = map (\k -> _meshes w md k) ks
+  Nothing
+geoOf md sys =
+  ks = _active md
+  nvs = _sumTo md md.ncomp (\sh -> sh.nv)
+  nfs = _sumTo md md.ncomp (\sh -> sh.nf)
+  nes = _sumTo md md.ncomp (\sh -> sh.ne)
+  fOff = vBase + nvs
+  eOff = fOff + 2 * nfs
+  iOff = eOff + nes
+  polys = map (\k -> if (k < md.ncomp) (_v4 (float (_sumTo md k (\sh -> sh.nf))) (float (_shOf md k).nf) (float (_sumTo md k (\sh -> sh.ne))) (float (_shOf md k).ne)) zero4) (range 0 4)
+  head = concat polys [_v4 (if md.att 1.0 0.0) sys.rcut (float (_nvMax md)) (float (_neMax md)), _v4 (float fOff) (float eOff) (float iOff) 0.0, zero4, zero4]
+  verts = _l.flatMap (\sh -> map (\v -> _v4 v.x v.y v.z 0.0) sh.verts) md.shs
+  faces = _l.flatMap (\k -> _l.flatMap (\f -> [f.n, _v4 (float f.s) (float f.c) 0.0 0.0]) (_facesOf md k)) ks
+  edges = _l.flatMap (\k -> map (\e -> _v4 (float (default 0 (_l.at e 0) + _sumTo md k (\sh -> sh.nv))) (float (default 0 (_l.at e 1) + _sumTo md k (\sh -> sh.nv))) 0.0 0.0) (_shOf md k).edges) ks
+  fidx = _l.flatMap (\k -> map (\i -> _v4 (float (i + _sumTo md k (\sh -> sh.nv))) 0.0 0.0 0.0) (_l.flatMap (\f -> f) (_shOf md k).faces)) ks
+  concat head (concat verts (concat faces (concat edges fidx)))
+_v4 x y z w = (x = x; y = y; z = z; w = w)
+_facesOf md k =
+  sh = _shOf md k
+  s0 = _sumTo md k (\x -> sum (map (\f -> len f) x.faces))
+  starts = _prefix (map (\f -> len f) sh.faces)
+  map (\j -> (n = (x = (_at sh.normals j).x; y = (_at sh.normals j).y; z = (_at sh.normals j).z; w = default 0.0 (_l.at sh.offsets j)) \
+    ; s = s0 + default 0 (_l.at starts j); c = len (default [] (_l.at sh.faces j)))) (range 0 sh.nf)
+_meshes w md k =
+  sh = _shOf md k
+  _ = scene.mesh w "s3" (meshName k 0) (roundedMesh sh skin)
+  _ = scene.mesh w "s3" (meshName k 1) (scene.sphere md.radius 20 14)
+  Nothing
+given md =
+  sys = sysOf md
+  [mdl.given sys (paramsOf md sys), _geoGiven md sys]
+_geoGiven md sys w =
+  _ = scene.buffer w "s3" "geo" (shader.vec 4) (geoOf md sys)
+  Nothing
+restart md =
+  sys = sysOf md
+  Cons (shaped md) (mdl.setup sys (paramsOf md sys) (kindsOf md))
+_ins r = r <- (geo = "geo")
+stepped md = mdl.scheduled (sysOf md) termK _ins md.every md.since (_pairs md)
+_pairs md = if md.paused 0 (md.steps / 2)
+viewed md w =
+  _ = scene.buffer w "s3" "cam" (shader.vec 4) [md.rot]
+  _ = map (\k -> _viewedKind w md k) (filter (\k -> _nOf md k > 0) (_active md))
+  Nothing
+_viewedKind w md k = scene.run w "s3" viewK (from = (params = "md.params"; state = "md.s"; bodies = "md.a"; kinds = "md.kinds"; base = "vbase" + toString k; cam = "cam") \
+  ; out = "view" + toString k; n = _nOf md k)
+skipped w =
+  _ = scene.skip w "s3"
+  Nothing
+readState w =
+  _ = scene.read w "s3" "md.s"
+  Nothing
+askTimes w =
+  _ = scene.timing w "s3" "t"
+  Nothing
+-- (the spheres' mesh made anew, at a radius)
+reballed md w =
+  _ = map (\k -> scene.mesh w "s3" (meshName k 1) (scene.sphere md.radius 20 14)) (_active md)
+  Nothing
+
+update md msg = _synced msg.kind (_update md msg)
+_update md msg = msg.kind ->
+  "scene.ready" = loom.withEffects (md <- (backend = msg.data.backend; why = msg.data.error)) (if (msg.data.backend == "webgpu") (restart (withShapes md)) [])
+  "key" = _keyed (md <- (held = keys.update md.held msg)) msg
+  "frame" = _framed md msg.data.dt
+  "pointer" = loom.pure (_pointed md msg.data)
+  "scene.data" = loom.pure (_measured md msg.data)
+  "event" = _evented md msg.data
+  "address" = _fromAddress (md <- (addressed = True)) msg.data.query
+  "scene.times" = loom.pure (md <- (times = msg.data.times; timed = msg.data.timed))
+  "address.copied" = loom.pure (md <- (copied = if msg.data.ok "link copied" "not copied: the address bar has the link"))
+  _ = loom.pure md
+_keyed md msg = if (keys.pressed msg "KeyR") (_reshaped md) \
+  (loom.pure ( \
+    (if (keys.pressed msg "KeyA") (_attracted md (not md.att)) \
+    (if (keys.pressed msg "KeyV") (md <- (mode = 1 - md.mode)) \
+    (if (keys.pressed msg "KeyD") (md <- (additive = not md.additive)) \
+    (if (keys.pressed msg "KeyC") (md <- (color = (md.color + 1) % len colorings)) \
+    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md)))))))
+_attracted md a = md <- (att = a; since = 1000; every = 2)
+-- (a drag turns the scene as plato's does, as a trackball: about the
+-- axis in the screen's plane across the drag (screen x right, y down,
+-- z toward the viewer), by an angle as long as the drag, the turn
+-- composed in the viewer's frame (dq rot): no gimbal lock)
+startRot = mdl.qmul (_axisTurn (v3 1.0 0.0 0.0) 0.45) (_axisTurn (v3 0.0 1.0 0.0) (0.0 - 0.6))
+_axisTurn a t = (x = a.x * m.sin (0.5 * t); y = a.y * m.sin (0.5 * t); z = a.z * m.sin (0.5 * t); w = m.cos (0.5 * t))
+_qnorm q =
+  n = m.sqrt (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+  (x = q.x / n; y = q.y / n; z = q.z / n; w = q.w / n)
+_turnedBy md dx dy =
+  l = m.sqrt (dx * dx + dy * dy)
+  if (l <= 0.0) md (md <- (rot = _qnorm (mdl.qmul (_axisTurn (v3 (dy / l) (dx / l) 0.0) (0.008 * l)) md.rot)))
+_pointed md p = if (p.type == "pointerdown") (md <- (drag = Just (val = (x = p.x; y = p.y)))) \
+  (if (p.type == "pointermove" && p.buttons > 0) (_dragged md p) (if (p.type == "pointerup" || p.type == "pointercancel") (md <- (drag = Nothing)) md))
+_dragged md p = md.drag ->
+  Nothing = md <- (drag = Just (val = (x = p.x; y = p.y)))
+  Just {val = d} = (_turnedBy md (p.x - d.x) (p.y - d.y)) <- (drag = Just (val = (x = p.x; y = p.y)))
+_evented md d = d.name ->
+  "solid" = _reshaped (_setComp md (\c -> c <- (solid = _int d.value c.solid)))
+  "count" = _reshaped (md <- (count = default md.count (_l.at counts (_int d.value 2))))
+  "att" = loom.pure (_attracted md (d.value == "true"))
+  "mode" = loom.pure (md <- (mode = _int d.value md.mode))
+  "radius" = _reballed (md <- (radius = _clampR (_float d.value md.radius)))
+  "additive" = loom.pure (md <- (additive = d.value == "true"))
+  "glow" = loom.pure (md <- (glow = _clampG (m.pow 10.0 (_float d.value (0.0 - 1.0)))))
+  "color" = loom.pure (md <- (color = _int d.value md.color))
+  "bg" = loom.pure (md <- (bg = _int d.value md.bg))
+  "zoom" = loom.pure (md <- (zoom = _clampZ (_float d.value md.zoom)))
+  "temp" = loom.pure (md <- (temp = _clampT (m.pow 10.0 (_float d.value 0.0))))
+  "steps" = loom.pure (md <- (steps = 2 * _int d.value (md.steps / 2)))
+  "pause" = loom.pure (md <- (paused = not md.paused))
+  "restart" = _reshaped md
+  "panel" = loom.pure (md <- (panel = not md.panel))
+  "link" = loom.withEffects md [_copyLink]
+  "ens" = loom.pure (md <- (ens = _int d.value md.ens))
+  "phi" = loom.pure (md <- (phi = _clampPhi (_float d.value md.phi)))
+  "pset" = loom.pure (md <- (pset = _clampP (m.pow 10.0 (_float d.value 0.0))))
+  _ = loom.pure md
+_reballed md = loom.withEffects md (if (md.backend == "webgpu") [reballed md] [])
+_setComp md f = md <- (comps = map (\k -> if (k == 0) (f (_comp md k)) (_comp md k)) (range 0 (len md.comps)))
+_clampPhi f = m.max (m.min f 0.74) 0.01
+_clampP p = m.max (m.min p 30.0) 0.01
+_clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
+_clampR r = m.max (m.min r 3.0) 0.2
+_clampG g = m.max (m.min g 1.0) 0.005
+_clampZ z = m.max (m.min z 4.0) 0.3
+_int s d = default d (toInt s)
+_float s d = default d (toFloat s)
+_reshaped md0 =
+  md = withShapes (md0 <- (stepsDone = 0; since = 0; every = 2))
+  loom.withEffects md (if (md.backend == "webgpu") (restart md) [])
+_framed md dt = if (md.backend /= "webgpu") (loom.withEffects md [skipped]) \
+  (_frameWith (md <- (frames = md.frames + 1; stepsDone = md.stepsDone + 2 * _pairs md; fps = _smoothed md.fps dt; fpsHist = _kept dt md.fpsHist \
+    ; temp = _clampT (md.temp * (1.0 + 0.01 * keys.axis md.held ["ArrowDown", "KeyX"] ["ArrowUp", "KeyW"])))))
+_kept dt h = if (dt <= 0.0 || dt > 1.0) h (_l.take 150 (Cons (1.0 / dt) h))
+_smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0.93 * fps + 0.07 / dt))
+_frameWith md0 =
+  sc = stepped md0
+  rd = md0.frames % 10 == 1
+  md = md0 <- (since = sc.since; readSince = if rd sc.since md0.readSince; box = if (md0.box > 0.0) md0.box (sysOf md0).start)
+  loom.withEffects md (concat (given md) (concat sc.effects (concat [viewed md, scene.drawing "s3" (viewOf md)] \
+    (concat (if rd [readState] []) (if (md.frames % 30 == 2) [askTimes] [])))))
+_measured md d = _measuredBy md (default (box = 0.0) (_l.at d.data 0))
+_measuredBy md st = if (st.box <= 0.0) md (_following (md <- (meas = st.temp; measRot = st.trot; measP = st.presAvg; box = st.box \
+  ; measPhi = volTot md / (st.box * st.box * st.box); pairsIn = 0.5 * st.pairs; missed = st.missed; measU = st.u / float md.count \
+  ; every = mdl.retune md.every md.readSince md.missed0 st listSkin; missed0 = st.missed)))
+_following md = if (md.ens == 0) (md <- (pset = _clampP md.measP)) (md <- (phi = _clampPhi (_fixed3n md.measPhi)))
+_fixed3n f = float (round (f * 1000.0)) / 1000.0
+-- (feature pairs a body pair, from one side, for bodies of nv vertices,
+-- nf faces, ne edges: each vertex against each face, both ways, and each
+-- edge pair; for a pair at random, the mean shape's)
+_evals md =
+  mean f = sum (map (\k -> float (_nOf md k) * f (_shOf md k)) (_active md)) / float md.count
+  2.0 * mean (\sh -> float sh.nv) * mean (\sh -> float sh.nf) + mean (\sh -> float sh.ne) * mean (\sh -> float sh.ne)
+
+-- ── The address ─────────────────────────────────────────────────
+
+-- (each setting not at its default: shape, n, att, view (rounded,
+-- spheres), radius, additive, glow, color, bg, ens and phi or P, T, steps,
+-- gamma)
+_modeKeys = ["rounded", "spheres"]
+_bgKeys = ["dark", "light"]
+queryOf md = _l.flatMap (\p -> p) [_q "shape" (keyOf (_shOf md 0).name) "cube", _q "n" (toString md.count) (toString startCount) \
+  , _q "att" (if md.att "1" "0") "0", _q "view" (default "" (_l.at _modeKeys md.mode)) "rounded" \
+  , if (md.mode == 1) (_q "radius" (_fixed md.radius) (_fixed 1.0)) [], _q "additive" (if md.additive "1" "0") "0" \
+  , if md.additive (_q "glow" (_fixed3 md.glow) (_fixed3 0.12)) [], _q "color" (default "" (_l.at _colorKeys md.color)) "plain" \
+  , _q "bg" (default "" (_l.at _bgKeys md.bg)) "dark" \
+  , if (md.ens == 0) (_q "phi" (_fixed3 md.phi) (_fixed3 phi)) [(key = "ens"; value = "npt"), (key = "P"; value = _fixed3 md.pset)] \
+  , _q "T" (_fixed3 md.temp) (_fixed3 startT), _q "steps" (toString md.steps) (toString steps), _q "gamma" (_fixed3 md.gamma) (_fixed3 gamma)]
+_q k v d = if (v == d) [] [(key = k; value = v)]
+_fromAddress md q = if (len q == 0) (loom.pure md) (_reshaped (_addressed md q))
+_addressed md q = (_setComp md (\c -> c <- (solid = _named (map (\s -> keyOf s.name) solids) (_qs q "shape") c.solid))) <- ( \
+  count = _qi q "n" md.count 8 8000; att = _flag (_qs q "att") md.att; mode = _named _modeKeys (_qs q "view") md.mode \
+  ; radius = _clampR (_float (_qs q "radius") md.radius); additive = _flag (_qs q "additive") md.additive; glow = _clampG (_float (_qs q "glow") md.glow) \
+  ; color = _named _colorKeys (_qs q "color") md.color; bg = _named _bgKeys (_qs q "bg") md.bg \
+  ; ens = _named ["nvt", "npt"] (_qs q "ens") md.ens; phi = _clampPhi (_float (_qs q "phi") md.phi); pset = _clampP (_float (_qs q "P") md.pset) \
+  ; temp = _clampT (_float (_qs q "T") md.temp); steps = 2 * (_qi q "steps" md.steps 2 64 / 2); gamma = m.max (m.min (_float (_qs q "gamma") md.gamma) 10.0) 0.0)
+_qs q k = default "" (address.param q k)
+_qi q k d lo hi = _clampI (_int (_qs q k) d) lo hi
+_named names v d = default d (_l.at (filter (\k -> default "" (_l.at names k) == v) (range 0 (len names))) 0)
+_flag v d = if (v == "1") True (if (v == "0") False d)
+_clampI x lo hi = if (x < lo) lo (if (x > hi) hi x)
+_synced kind r = if ((kind == "key" || kind == "event" || kind == "address") && r.model.addressed) (_linked r (queryOf r.model)) r
+_linked r q =
+  l = join "&" (map (\p -> p.key + "=" + p.value) q)
+  if (l == r.model.link) r (r <- (model = r.model <- (link = l; copied = ""); effects = concat r.effects [_setAddress q]))
+_setAddress q w =
+  _ = address.setQuery w q
+  Nothing
+_copyLink w =
+  _ = address.copy w "link"
+  Nothing
+
+-- ── The panel ───────────────────────────────────────────────────
+
+view md = "<style>body{background:" + _bgCss md + "}</style>" + _style + _trace md + (if md.panel (_panel md) _shown)
+_trace md =
+  hs = md.fpsHist
+  top = m.max 70.0 (fold (\a x -> m.max a x) 0.0 hs)
+  y f = 54.0 - 48.0 * m.min f top / top
+  nh = len hs
+  pts = join " " (map (\k -> _fixed1 (156.0 - float k * 150.0 / 149.0) + "," + _fixed1 (y (default 0.0 (_l.at hs k)))) (range 0 nh))
+  guide f = "<line x1=\"6\" x2=\"156\" y1=\"" + _fixed1 (y f) + "\" y2=\"" + _fixed1 (y f) + "\" stroke=\"#7d8aa0\" stroke-width=\"0.6\" stroke-dasharray=\"3 3\"/>" \
+    + "<text x=\"158\" y=\"" + _fixed1 (y f + 3.0) + "\" fill=\"#7d8aa0\" font-size=\"8\">" + toString (round f) + "</text>"
+  "<div id=\"trace\"><div class=\"row\"><span>frames / s</span><span class=\"num\">" + _fixed1 md.fps + "</span></div>" \
+    + "<svg width=\"172\" height=\"58\" viewBox=\"0 0 172 58\">" + guide 30.0 + guide 60.0 \
+    + "<polyline fill=\"none\" stroke=\"#d9b26a\" stroke-width=\"1.4\" points=\"" + pts + "\"/></svg></div>"
+_style = "<style>body{margin:0}" \
+  + "#trace{position:fixed;top:12px;left:12px;padding:8px 10px 4px;background:rgba(14,18,28,.82);backdrop-filter:blur(6px);" \
+  + "border:1px solid rgba(140,160,200,.18);border-radius:10px;font:12px system-ui,sans-serif;color:#cdd6e4}" \
+  + "#trace .row{display:flex;justify-content:space-between}#trace .num{font-variant-numeric:tabular-nums;color:#e8eef8}" \
+  + "canvas#s3{margin:0 auto;touch-action:none;cursor:grab}" \
+  + "#panel{position:fixed;top:12px;right:12px;width:270px;max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box;padding:12px 14px;" \
+  + "background:rgba(14,18,28,.82);backdrop-filter:blur(6px);border:1px solid rgba(140,160,200,.18);border-radius:10px;" \
+  + "font:13px/1.35 system-ui,sans-serif;color:#cdd6e4}" \
+  + "#panel h1{font:600 14px system-ui,sans-serif;margin:0 0 2px;color:#e8eef8}#panel .sub{font-size:11px;color:#7d8aa0;margin-bottom:8px}" \
+  + "#panel h2{font:600 10px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#7d8aa0;margin:12px 0 5px}" \
+  + "#panel .seg{display:flex;flex-wrap:wrap;gap:4px}#panel button{font:12px system-ui,sans-serif;color:#cdd6e4;background:rgba(255,255,255,.06);" \
+  + "border:1px solid rgba(140,160,200,.2);border-radius:6px;padding:3px 8px;cursor:pointer}#panel button:hover{background:rgba(255,255,255,.12)}" \
+  + "#panel button.on{background:#d9b26a;color:#14171f;border-color:#d9b26a}#panel input[type=range]{width:100%;accent-color:#d9b26a}" \
+  + "#panel .row{display:flex;justify-content:space-between;align-items:baseline}#panel .num{font-variant-numeric:tabular-nums;color:#e8eef8}" \
+  + "#panel .stats{display:grid;grid-template-columns:auto auto;gap:2px 10px;font-variant-numeric:tabular-nums}#panel .stats span:nth-child(odd){color:#7d8aa0}" \
+  + "#panel .keys{font-size:11px;color:#6d7890;margin-top:10px}#panel label{cursor:pointer}#panel .note{font-size:11px;color:#7d8aa0}" \
+  + "#show{position:fixed;top:12px;right:12px;font:12px system-ui,sans-serif;color:#cdd6e4;background:rgba(14,18,28,.82);" \
+  + "border:1px solid rgba(140,160,200,.25);border-radius:8px;padding:5px 10px;cursor:pointer}</style>"
+_shown = "<button id=\"show\" data-on-click=\"panel\">parameters</button>"
+_panel md =
+  sh = _shOf md 0
+  "<div id=\"panel\"><div class=\"row\"><h1>Polyhedra of Lennard-Jones points</h1>" \
+  + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
+  + "<div class=\"row\" style=\"margin-bottom:6px\"><button id=\"link\" data-on-click=\"link\" title=\"the address bar always holds these settings\">copy link</button>" \
+  + "<span class=\"note\">" + md.copied + "</span></div>" \
+  + "<div class=\"sub\">" + toString md.count + " " + sh.name + "s, DEM: LJ between each vertex and face, and each pair of edges; drag to turn the view</div>" \
+  + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
+  + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
+  + "<h2>Shape</h2>" + _seg "solid" (_comp md 0).solid (map (\s -> s.name) solids) \
+  + "<div class=\"note\" style=\"margin-top:4px\">" + toString sh.nv + " vertices, " + toString sh.nf + " faces, " + toString sh.ne + " edges; moments " \
+  + join ", " (map (\x -> _fixed x) sh.moments) + " (mass " + _fixed sh.mass + ")</div>" \
+  + "<h2>Interaction</h2><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
+  + "> attraction (LJ; off: WCA, repulsive only)</label>" \
+  + "<h2>View</h2>" + _seg "mode" md.mode ["rounded", "spheres"] \
+  + (if (md.mode == 1) ("<div class=\"row\" style=\"margin-top:6px\"><span>radius</span><span class=\"num\">" + _fixed md.radius + "</span></div>" \
+      + "<input type=\"range\" id=\"radius\" data-on-change=\"radius\" min=\"0.2\" max=\"3\" step=\"0.05\" value=\"" + toString md.radius + "\">") "") \
+  + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"additive\" data-on-change=\"additive\"" + (if md.additive " checked" "") \
+  + "> additive (the density, seen through)</label></div>" \
+  + (if md.additive ("<div class=\"row\"><span>glow</span><span class=\"num\">" + _fixed3 md.glow + "</span></div>" \
+      + "<input type=\"range\" id=\"glow\" data-on-input=\"glow\" min=\"-2.3\" max=\"0\" step=\"0.01\" value=\"" + toString (_log10 md.glow) + "\">") "") \
+  + "<div class=\"row\" style=\"margin-top:6px\"><span>zoom</span></div><input type=\"range\" id=\"zoom\" data-on-input=\"zoom\" min=\"0.3\" max=\"4\" step=\"0.05\" value=\"" + toString md.zoom + "\">" \
+  + "<h2>Colour by</h2>" + _seg "color" md.color colorings \
+  + (if md.additive "" ("<h2>Background</h2>" + _seg "bg" md.bg backgroundNames)) \
+  + "<h2>Ensemble</h2>" + _seg "ens" md.ens ["NVT", "NPT"] \
+  + (if (md.ens == 0) ("<div class=\"row\" style=\"margin-top:6px\"><span>packing fraction <span class=\"num\">" + _fixed3 md.phi + "</span></span>" \
+       + "<span>now <span class=\"num\">" + _fixed3 md.measPhi + "</span></span></div>" \
+       + "<input type=\"range\" id=\"phi\" data-on-input=\"phi\" min=\"0.02\" max=\"0.74\" step=\"0.005\" value=\"" + toString md.phi + "\">") \
+      ("<div class=\"row\" style=\"margin-top:6px\"><span>pressure <span class=\"num\">" + _fixed md.pset + "</span></span>" \
+       + "<span>packing <span class=\"num\">" + _fixed3 md.measPhi + "</span></span></div>" \
+       + "<input type=\"range\" id=\"pset\" data-on-input=\"pset\" min=\"-2\" max=\"1.5\" step=\"0.01\" value=\"" + toString (_log10 md.pset) + "\">")) \
+  + "<div class=\"row\"><span>measured pressure</span><span class=\"num\">" + _fixed md.measP + "</span></div>" \
+  + "<h2>Temperature</h2><div class=\"row\"><span>set <span class=\"num\">" + _fixed md.temp + "</span></span>" \
+  + "<span>measured <span class=\"num\">" + _fixed md.meas + "</span>, turning <span class=\"num\">" + _fixed md.measRot + "</span></span></div>" \
+  + "<div class=\"row\"><span>energy / body</span><span class=\"num\" id=\"energy\">" + _fixed3 md.measU + " + " + _fixed3 (1.5 * md.meas + 1.5 * md.measRot) \
+  + " = " + _fixed3 (md.measU + 1.5 * md.meas + 1.5 * md.measRot) + "</span></div>" \
+  + "<input type=\"range\" id=\"temp\" data-on-input=\"temp\" min=\"-1.7\" max=\"0.7\" step=\"0.01\" value=\"" + toString (_log10 md.temp) + "\">" \
+  + "<h2>Steps a frame</h2><div class=\"row\"><span class=\"num\">" + toString md.steps + "</span></div>" \
+  + "<input type=\"range\" id=\"steps\" data-on-input=\"steps\" min=\"1\" max=\"32\" step=\"1\" value=\"" + toString (md.steps / 2) + "\">" \
+  + "<div class=\"seg\" style=\"margin-top:8px\"><button id=\"pause\" data-on-click=\"pause\"" + (if md.paused " class=\"on\"" "") + ">" \
+  + (if md.paused "paused" "pause") + "</button><button id=\"restart\" data-on-click=\"restart\">restart</button></div>" \
+  + "<h2>Performance</h2><div class=\"stats\"><span>frames / s</span><span class=\"num\">" + _fixed1 md.fps + "</span>" \
+  + "<span>steps / s</span><span class=\"num\">" + toString (round (md.fps * float (2 * _pairs md))) + "</span>" \
+  + "<span>step</span><span class=\"num\">" + toString md.stepsDone + "</span>" \
+  + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span>" \
+  + "<span>pairs in reach</span><span class=\"num\">" + toString (round md.pairsIn) + "</span>" \
+  + "<span>pairs / s</span><span class=\"num\">" + _big (md.pairsIn * md.fps * float (2 * _pairs md)) + "</span>" \
+  + "<span>feature pairs / s</span><span class=\"num\">" + _big (2.0 * md.pairsIn * _evals md * md.fps * float (2 * _pairs md)) + "</span>" \
+  + "<span>lists every</span><span class=\"num\">" + toString md.every + " steps</span>" \
+  + (if (md.missed > 0.0) ("<span>missed</span><span class=\"num\">" + toString (round md.missed) + "</span>") "") + "</div>" \
+  + _timesShown md \
+  + "<div class=\"keys\">drag: turn &middot; keys: space pause &middot; R restart &middot; A attraction &middot; V view &middot; D additive &middot; C colour &middot; up / down (W / X) temperature</div></div>"
+_timesShown md = if (not md.timed) "<div class=\"keys\">(no GPU timestamps here)</div>" \
+  (if (len md.times == 0) "" ("<h2>GPU ms a frame</h2><div class=\"stats\">" \
+    + join "" (map (\t -> "<span>" + t.label + "</span><span class=\"num\">" + _fixed3 t.perFrame + "</span>") md.times) \
+    + "<span>sum</span><span class=\"num\">" + _fixed3 (sum (map (\t -> t.perFrame) md.times)) + "</span></div>"))
+_indexOf x xs = default 0 (_l.at (filter (\k -> default 0 (_l.at xs k) == x) (range 0 (len xs))) 0)
+_seg name on labels = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
+  + "\" data-on-click=\"" + name + "\"" + (if (k == on) " class=\"on\"" "") + ">" + default "" (_l.at labels k) + "</button>") (range 0 (len labels))) + "</div>"
+_log10 t = float (round (m.log t / 2.302585093 * 100.0)) / 100.0
+_fixed x = toString (float (round (x * 100.0)) / 100.0)
+_fixed3 x = toString (float (round (x * 1000.0)) / 1000.0)
+_fixed1 x = toString (float (round (x * 10.0)) / 10.0)
+_big x = if (x >= 1.0e9) (_fixed (x / 1.0e9) + " G") (if (x >= 1.0e6) (_fixed1 (x / 1.0e6) + " M") (toString (round x)))
+
+main world =
+  _ = scene.open world (id = "s3"; width = 720; height = 720; backend = "webgpu")
+  _ = scene.frames world "s3" "frame"
+  _ = scene.pointer world "s3" "ptr"
+  _ = keys.listen world "keys"
+  _ = address.read world "start"
+  loom.run world (init = loom.pure init; update = update; view = view; render = idiomorph.morph)
