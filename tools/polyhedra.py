@@ -10,7 +10,9 @@ convex hull's, coplanar triangles merged; vertices counterclockwise seen
 from outside), its edges (vertex a, vertex b, the face on each side), the
 faces around each vertex in order (to round its corner), its principal
 moments of inertia (a unit of mass, uniform density), its circumradius,
-surface area, and integral of mean curvature (the sum over edges of
+surface area, the attractive energy of two touching face to face (its
+largest faces; see face_bond: the demo scales attraction by it, so faces
+bond alike), and integral of mean curvature (the sum over edges of
 length times exterior angle, over 2), so that its volume rounded by r is
 V + A r + M r^2 + 4/3 pi r^3 (Steiner)."""
 import itertools, os
@@ -222,7 +224,78 @@ def solid(name, P, expect):
     area = sum(0.5 * np.linalg.norm(sum(np.cross(P[f[k]], P[f[(k + 1) % len(f)]]) for k in range(len(f)))) for f in faces)
     meanc = sum(0.5 * L * np.arccos(np.clip(normals[fl] @ normals[fr], -1, 1)) for L, (_, _, fl, fr) in zip(lens, edges))
     circ = np.linalg.norm(P, axis=1).max()
-    return dict(name=name, verts=P, faces=faces, edges=edges, rings=rings, moments=np.diag(I), area=area, meanc=meanc, circ=circ)
+    d = dict(name=name, verts=P, faces=faces, edges=edges, rings=rings, moments=np.diag(I), area=area, meanc=meanc, circ=circ)
+    d['bond'] = face_bond(d)
+    return d
+
+RC = 2.5
+RMIN = 2 ** (1 / 6)
+
+def lj(r):
+    return 4 * (r ** -12 - r ** -6)
+
+def u_att(r):
+    """LJ's attractive part (WCA's split): -1 within its minimum, LJ beyond,
+    shifted to 0 at RC"""
+    r = np.asarray(r, float)
+    return np.where(r < RMIN, -1.0, lj(np.maximum(r, RMIN))) * (r < RC) - lj(RC) * (r < RC)
+
+def nearest_on_face(p, P, f, n):
+    """the nearest point to p of the convex face f (counterclockwise about
+    n): p's foot on its plane if within it, else the nearest of its edges'"""
+    c = P[f[0]]
+    x = p - n * np.dot(n, p - c)
+    inside, best, bd = True, None, np.inf
+    for k in range(len(f)):
+        a, b = P[f[k]], P[f[(k + 1) % len(f)]]
+        ab = b - a
+        if np.dot(np.cross(ab, x - a), n) < 0: inside = False
+        t = np.clip(np.dot(p - a, ab) / np.dot(ab, ab), 0, 1)
+        q = a + t * ab
+        if np.dot(p - q, p - q) < bd: best, bd = q, np.dot(p - q, p - q)
+    return x if inside else best
+
+def seg_dist(p1, q1, p2, q2):
+    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
+    a, e, f, c, b = d1 @ d1, d2 @ d2, d2 @ r, d1 @ r, d1 @ d2
+    den = a * e - b * b
+    s = np.clip((b * f - c * e) / den, 0, 1) if den > 1e-6 * a * e else 0.0
+    t = (b * s + f) / e
+    if t < 0: s, t = np.clip(-c / a, 0, 1), 0.0
+    elif t > 1: s, t = np.clip((b - c) / a, 0, 1), 1.0
+    return np.linalg.norm(p1 + d1 * s - p2 - d2 * t)
+
+def dem_att(Pi, Pj, faces, edges):
+    """the DEM model's attractive energy between bodies of vertices Pi and
+    Pj (each the same solid): each vertex against each face, both ways,
+    and each pair of edges"""
+    def normals(P):
+        return [np.cross(P[f[1]] - P[f[0]], P[f[2]] - P[f[0]]) / np.linalg.norm(np.cross(P[f[1]] - P[f[0]], P[f[2]] - P[f[0]])) for f in faces]
+    ni, nj = normals(Pi), normals(Pj)
+    u = 0.0
+    for A, B, nB in ((Pi, Pj, nj), (Pj, Pi, ni)):
+        for p in A:
+            for f, n in zip(faces, nB):
+                u += u_att(np.linalg.norm(p - nearest_on_face(p, B, f, n)))
+    for a, b, _, _ in edges:
+        for c, d, _, _ in edges:
+            u += u_att(seg_dist(Pi[a], Pi[b], Pj[c], Pj[d]))
+    return float(u)
+
+def face_bond(d):
+    """the attractive energy of two of the solid touching face to face (its
+    largest face, the other's turned over onto it: a half turn about the
+    line from the face's centre to its first vertex), the faces RMIN
+    apart"""
+    P, faces = d['verts'], d['faces']
+    areas = [0.5 * np.linalg.norm(sum(np.cross(P[f[k]], P[f[(k + 1) % len(f)]]) for k in range(len(f)))) for f in faces]
+    f = faces[int(np.argmax(np.round(areas, 9)))]
+    c = P[f].mean(0)
+    n = np.cross(P[f[1]] - P[f[0]], P[f[2]] - P[f[0]]); n /= np.linalg.norm(n)
+    u = P[f[0]] - c; u /= np.linalg.norm(u)
+    R = 2 * np.outer(u, u) - np.eye(3)   # a half turn about u
+    Pj = c + (P - c) @ R.T + n * RMIN
+    return dem_att(P, Pj, faces, d['edges'])
 
 def num(x):
     x = float(x)
@@ -237,8 +310,8 @@ def mi(d):
     es = ', '.join('[%s]' % ', '.join(str(i) for i in e) for e in d['edges'])
     rs = ', '.join('[%s]' % ', '.join(str(i) for i in r) for r in d['rings'])
     ms = ', '.join(num(x) for x in d['moments'])
-    return ('(name = "%s"; verts = [%s]; faces = [%s]; edges = [%s]; rings = [%s]; moments = [%s]; area = %s; meanc = %s; circ = %s)'
-            % (d['name'], vs, fs, es, rs, ms, num(d['area']), num(d['meanc']), num(d['circ'])))
+    return ('(name = "%s"; verts = [%s]; faces = [%s]; edges = [%s]; rings = [%s]; moments = [%s]; area = %s; meanc = %s; circ = %s; bond = %s)'
+            % (d['name'], vs, fs, es, rs, ms, num(d['area']), num(d['meanc']), num(d['circ']), num(d['bond'])))
 
 if __name__ == '__main__':
     out = [solid(n, f(), e) for n, f, e in SOLIDS]
@@ -250,4 +323,4 @@ if __name__ == '__main__':
                  ''.join('_s%d = %s\n' % (k, mi(d)) for k, d in enumerate(out))
                  + '\nsolids = [' + ', '.join('_s%d' % k for k in range(len(out))) + ']\n')
     for d in out:
-        print('%-28s V %3d F %3d  I %s  circ %.3f' % (d['name'], len(d['verts']), len(d['faces']), np.round(d['moments'], 4), d['circ']))
+        print('%-28s V %3d F %3d  I %s  circ %.3f  bond %.2f' % (d['name'], len(d['verts']), len(d['faces']), np.round(d['moments'], 4), d['circ'], d['bond']))

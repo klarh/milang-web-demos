@@ -57,10 +57,10 @@ listSkin = 0.4
 termIns = concat mdl.termIns [shader.field "geo" (shader.vec 4)]
 vBase = 8
 _ix x = mdl.floorInt (x + 0.5)
-spOf b =
+spOf b lam =
   g = b.geo 4
   o = b.geo 5
-  (att = g.x; rcut = g.y; nvMax = _ix g.z; neMax = _ix g.w; fOff = _ix o.x; eOff = _ix o.y; iOff = _ix o.z)
+  (att = g.x; rcut = g.y; lam = lam; nvMax = _ix g.z; neMax = _ix g.w; fOff = _ix o.x; eOff = _ix o.y; iOff = _ix o.z)
 vertOf b v = xyz (b.geo (vBase + v))
 faceOf b sp fi =
   n = b.geo (sp.fOff + 2 * fi)
@@ -93,17 +93,25 @@ sc3 v k = v3 (v.x * k) (v.y * k) (v.z * k)
 add4 a b = (x = a.x + b.x; y = a.y + b.y; z = a.z + b.z; w = a.w + b.w)
 clamp01 x = if (x < 0.0) 0.0 (if (x > 1.0) 1.0 x)
 
--- (Lennard-Jones's -dU/dr (x) and U (y), shifted to 0 at rcut, held
--- linear below 0.85 (LJ is 17.5 there: bodies put closer are pushed out at
--- 320, not thrown); none at rcut or beyond)
+-- (Lennard-Jones's -dU/dr (x) and U (y), split as WCA does: its
+-- repulsive part (within its minimum, 2^(1/6), raised by 1 to end at 0
+-- there) and its attractive part (-1 within the minimum, LJ beyond),
+-- shifted to 0 at rcut and scaled by sp.lam, the pair's attraction (see
+-- bondOf); held linear below 0.85 (LJ is 17.5 there: bodies put closer
+-- are pushed out at 320, not thrown); none at rcut or beyond. WCA alone
+-- with rcut at the minimum.)
 ljFU sp r =
   rr = if (r < 0.85) 0.85 r
   s2 = 1.0 / (rr * rr)
   s6 = s2 * s2 * s2
   c2 = 1.0 / (sp.rcut * sp.rcut)
   c6 = c2 * c2 * c2
-  f = 24.0 * s6 * (2.0 * s6 - 1.0) / rr
-  u = 4.0 * (s6 * s6 - s6) - 4.0 * (c6 * c6 - c6) + f * (rr - r)
+  uc = 4.0 * (c6 * c6 - c6)
+  fl = 24.0 * s6 * (2.0 * s6 - 1.0) / rr
+  ul = 4.0 * (s6 * s6 - s6) + fl * (rr - r)
+  inner = r < 1.122462
+  f = if inner fl (sp.lam * fl)
+  u = if inner (ul + 1.0 - sp.lam * (1.0 + uc)) (sp.lam * (ul - uc))
   if (r >= sp.rcut) (x = 0.0; y = 0.0) (x = f; y = u)
 -- (the force (xyz) on the point p of a pair p, q at distance r, and its
 -- energy (w))
@@ -203,9 +211,10 @@ edgeEdges b sp qi qj d pi pj e =
 -- rest, edge c - nvMax of me's against o's edges (past a kind's vertices
 -- or edges, nothing)
 demModel b pr me o d c =
-  sp = spOf b
   ki = b.kinds me.kind
   kj = b.kinds o.kind
+  -- (the pair's attraction: its kinds' (geo.z), their geometric mean)
+  sp = spOf b (m.sqrt (ki.geo.z * kj.geo.z))
   pi = polyOf b me.kind
   pj = polyOf b o.kind
   if (c < sp.nvMax) (_vf b sp me o d ki kj pi pj c) (_ee b sp me o d pi pj (c - sp.nvMax))
@@ -256,11 +265,20 @@ shapeOf k s =
   ns = map (\f -> _norm (cross3 (_at vs (default 0 (_l.at f 1)) - _at vs (default 0 (_l.at f 0))) (_at vs (default 0 (_l.at f 2)) - _at vs (default 0 (_l.at f 0))))) sol.faces
   vol = 8.0 * s * s * s
   mo = map (\x -> x * vol * s * s) sol.moments
+  -- (the bond at scale 1: the 3D components have none other yet)
   circ = sol.circ * s
   (name = sol.name; verts = vs; faces = sol.faces; edges = sol.edges; rings = sol.rings; normals = ns \
   ; offsets = map (\k -> dot3 (_at ns k) (_at vs (default 0 (_l.at (default [] (_l.at sol.faces k)) 0)))) (range 0 (len sol.faces)) \
-  ; nv = len vs; nf = len sol.faces; ne = len sol.edges; mass = vol; moments = mo; circ = circ \
+  ; nv = len vs; nf = len sol.faces; ne = len sol.edges; mass = vol; moments = mo; circ = circ; bond = sol.bond \
   ; rounded = vol + sol.area * s * s * skin + sol.meanc * s * skin * skin + 4.18879020 * skin * skin * skin; spacing = 2.0 * circ + 1.3)
+
+-- (a kind's attraction: scaled so that two of it touching face to face
+-- (their largest faces) bond as two cubes do: as the sum of LJ over each
+-- vertex and face and each pair of edges grows with them, the bond would
+-- else grow with the shape's vertices, faces and edges; the solids' bonds
+-- are computed by tools/polyhedra.py)
+cubeBond = (solidAt 1).bond
+bondOf sh = cubeBond / sh.bond
 
 -- a spheropolyhedron's mesh: the core grown by r (as plato draws them):
 -- each face moved out along its normal; each edge a strip of a cylinder,
@@ -420,7 +438,7 @@ kindsOf md = map (\k -> _kindOf md k) (_active md)
 _kindOf md k =
   sh = _shOf md k
   (inertia = (x = default 0.0 (_l.at sh.moments 0); y = default 0.0 (_l.at sh.moments 1); z = default 0.0 (_l.at sh.moments 2); w = sh.mass) \
-  ; geo = (x = sh.circ; y = sh.rounded; z = 0.0; w = 0.0); v0 = _sumTo md k (\sh -> sh.nv); nv = sh.nv)
+  ; geo = (x = sh.circ; y = sh.rounded; z = bondOf sh; w = 0.0); v0 = _sumTo md k (\sh -> sh.nv); nv = sh.nv)
 _sumTo md k f = sum (map (\j -> f (_shOf md j)) (range 0 k))
 
 -- (the model's buffer, geo (see termIns), and each kind's first body,
