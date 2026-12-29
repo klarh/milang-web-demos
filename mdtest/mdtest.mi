@@ -1,0 +1,96 @@
+-- mdtest: mdlib's checks. Lennard-Jones points (cut at 2.5, shifted)
+-- whose moments of inertia differ (1, 2, 3; in 2D, I_z 0.5), so their
+-- rotations are integrated and thermostatted though nothing turns them.
+-- The page's query: dim (2, 3), n, rho, T, gamma (0: NVE), steps (a
+-- frame), every (steps between neighbour lists). It shows the state as
+-- text (#state) every 20 frames, and the bodies on asking (#bodies).
+{scene; address} = import "../deps.mi"
+md = import "../mdlib/mdlib.mi"
+m = import "std/math"
+_l = import "std/list"
+
+rcut = 2.5
+ljK = md.ljK
+
+_get q k d = default d (toFloat (default "" (address.param q k)))
+settingsOf q =
+  get = _get q
+  dim = round (get "dim" 3.0)
+  n0 = round (get "n" 1000.0)
+  side = _side n0 dim 1
+  n = if (dim == 3) (side * side * side) (side * side)
+  rho = get "rho" 0.6
+  start = if (dim == 3) (m.pow (float n / rho) (1.0 / 3.0)) (m.sqrt (float n / rho))
+  skin = 0.4
+  md.plan (id = "s"; count = n; dim = dim; kMax = if (dim == 3) 96 32; nterm = 1; rlist = rcut + skin; start = start \
+    ; side = side; skin = skin; temp = get "T" 1.5; gamma = get "gamma" 1.0; steps = round (get "steps" 10.0); every = round (get "every" 0.0); dt = get "dt" 0.005)
+_side n dim k = if ((if (dim == 3) (k * k * k) (k * k)) >= n) k (_side n dim (k + 1))
+_coprime n k = if (_gcd n k == 1) k (_coprime n (k + 1))
+_gcd a b = if (b == 0) a (_gcd b (a % b))
+
+paramsOf s = (dt = s.dt; temp = s.temp; gamma = s.gamma; ens = 0; pset = 1.0; boxT = s.start; count = s.count; kMax = s.kMax; nterm = 1 \
+  ; dim = s.dim; reach = rcut; width = 0.0; rlist = s.rlist; skin = s.skin; nc = s.nc; start = s.start; side = s.side \
+  ; stride = _coprime s.count (round (0.618 * float s.count)); c1 = s.count; c2 = s.count; c3 = s.count; seed = 0.123)
+kindsOf s = [(inertia = if (s.dim == 3) (x = 1.0; y = 2.0; z = 3.0; w = 1.0) (x = 0.0; y = 0.0; z = 0.5; w = 1.0); geo = (x = 0.0; y = 0.0; z = 0.0; w = 0.0))]
+
+-- (the model: the settings, the steps taken, frames)
+update st msg = msg.kind ->
+  "address" = _started st (settingsOf msg.data.query)
+  "scene.ready" = st <- (ready = True)
+  "frame" = _framed st
+  "scene.data" = _shown st msg.data
+  "scene.times" = _timesShown st msg.data
+  "event" = _asked st msg.data
+  _ = st
+_started st s = st <- (sys = Just s; fresh = True)
+_framed st = st.sys ->
+  Nothing = st <- (skip = True)
+  Just {val = s} = _run st s
+_run st s =
+  fx = if st.fresh (md.setup s (paramsOf s) (kindsOf s)) []
+  pairs = s.steps / 2
+  -- (pairs of steps, a to b and back; the neighbours as often as needed,
+  -- or every s.every if it is set)
+  every = if (s.every > 0) s.every st.every
+  since0 = if st.fresh 0 st.since
+  sc = md.scheduled s ljK (\r -> r) every since0 pairs
+  rd = st.frames % 20 == 19
+  reads = if rd [\w -> _read w s] []
+  st <- (fresh = False; done = st.done + 2 * pairs; frames = st.frames + 1; since = sc.since; every = every \
+    ; readSince = if rd sc.since st.readSince; effects = concat fx (concat sc.effects reads))
+_read w s =
+  _ = scene.read w "s" "md.s"
+  _ = scene.timing w "s" "t"
+  Nothing
+_shown st d = d.name ->
+  "md.s" = _stateRead st (default (box = 0.0; maxd = 0.0; missed = 0.0) (_l.at d.data 0))
+  "md.a" = st <- (bodiesText = join ";" (map (\b -> join "," (map toString [b.pos.x, b.pos.y, b.pos.z, b.aux.x, b.aux.y, b.aux.z])) d.data))
+  _ = st
+_stateRead st x = st.sys ->
+  Nothing = st
+  Just {val = s} = st <- (stateText = _stateText x + " every " + toString st.every; every = md.retune st.every st.readSince st.missed0 x s.skin; missed0 = x.missed)
+_stateText x = "box " + toString x.box + " pres " + toString x.pres + " presAvg " + toString x.presAvg + " temp " + toString x.temp \
+  + " trot " + toString x.trot + " u " + toString x.u + " vir " + toString x.vir + " maxd " + toString x.maxd + " missed " + toString x.missed \
+  + " pairs " + toString x.pairs + " steps " + toString x.steps
+_timesShown st d = st <- (timesText = join " " (map (\t -> t.label + " " + toString (t.ms / m.max 1.0 (float d.frames))) d.times))
+_asked st d = if (d.name == "bodies") (st <- (effects = [\w -> _readA w])) st
+_readA w =
+  _ = scene.read w "s" "md.a"
+  Nothing
+
+step world st0 msg =
+  st = update (st0 <- (effects = []; skip = False)) msg
+  _ = map (\f -> f world) st.effects
+  _ = if (msg.kind == "frame") (if st.skip (scene.skip world "s") (scene.draw world "s" (scene.frame (scene.camera [0.0, 0.0, 5.0] [0.0, 0.0, 0.0]) []))) (Ok 0)
+  _ = world.page.set (id = "state"; html = st.stateText)
+  _ = world.page.set (id = "times"; html = st.timesText)
+  _ = world.page.set (id = "bodies"; html = st.bodiesText)
+  st
+
+main world =
+  _ = scene.open world (id = "s"; width = 64; height = 64; backend = "webgpu")
+  _ = scene.frames world "s" "frame"
+  _ = address.read world "q"
+  _ = world.page.set (id = "ask"; html = "<button id=\"b\" data-on-click=\"bodies\">bodies</button>")
+  world.page.serve (state = (sys = Nothing; ready = False; fresh = False; done = 0; frames = 0; since = 0; every = 4; readSince = 1; missed0 = 0.0; effects = []; skip = False \
+    ; stateText = ""; timesText = ""; bodiesText = ""); step = step)

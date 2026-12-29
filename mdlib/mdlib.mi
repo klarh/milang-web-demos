@@ -1,0 +1,489 @@
+-- mdlib: molecular dynamics of rigid bodies on the GPU (scene3d-web's
+-- kernels), in 2D and 3D alike
+--
+-- Bodies carry a position, a velocity, an orientation (a quaternion q, x y
+-- z its vector part, w its scalar) and its conjugate angular momentum (the
+-- quaternion p = 2 q (0, L), L in the body's frame, as hoomd-blue keeps
+-- it), and a kind: its mass, its principal moments of inertia (its shape
+-- given in its principal frame), its circumradius and its area (volume).
+-- A zero moment leaves that axis out: a 2D body is (0, 0, I_z), and is
+-- the same code as a 3D one.
+--
+-- A step is BAOAB Langevin dynamics (Leimkuhler and Matthews): a kick by
+-- the forces and torques, half a drift, the thermostat's exact
+-- Ornstein-Uhlenbeck step on the velocity and on the body-frame angular
+-- momentum (rate gamma), half a drift. The rotation's drifts are
+-- NO_SQUISH's free rotations (Miller et al. 2002, as hoomd-blue's
+-- TwoStepNVE): about z, y, x, y, z, each exact. The model's forces come
+-- from its terms (see termOf); the step is one kernel (move), then sums
+-- over the bodies (a tree, 64 to one) and one thread for the box: the
+-- pressure, the temperatures, and the barostat (NPT: stochastic cell
+-- rescaling, Bernetti and Bussi 2020; NVT: the box drawn toward its
+-- target), its scale applied at the next step's end.
+--
+-- Neighbours: each body's within rlist (= the largest reach + skin), kMax
+-- a body, from a cell list (each body's cell, a bitonic sort of (cell,
+-- body) in passes, each cell's start by binary search), rebuilt every
+-- few steps; the steps between are counted on the GPU when a body moved
+-- further than half the skin (missed: should stay 0).
+
+{scene} = import "../deps.mi"
+m = import "std/math"
+_l = import "std/list"
+shader = scene.shader
+{(+); (-); (*); (/)} = scene.ops
+
+-- ── Types ───────────────────────────────────────────────────────
+
+_f = shader.field
+_v4 = shader.vec 4
+
+-- | A body: pos (xyz), vel (xyz), q, p; aux
+-- (its share of the virial, of the energy, its pairs within reach); kind
+body = shader.struct "Body" [_f "pos" _v4, _f "vel" _v4, _f "q" _v4, _f "p" _v4, _f "aux" _v4, _f "kind" shader.i32]
+-- | A kind of body: inertia (principal moments x y z; w the mass), geo
+-- (x its circumradius, y its area or volume)
+kind = shader.struct "Kind" [_f "inertia" _v4, _f "geo" _v4]
+-- | What the steps are given: dt, temp, gamma; ens (0 NVT, 1 NPT), pset,
+-- boxT; count, kMax, nterm (a pair's terms), dim (2, 3); reach (two
+-- bodies interact within their circumradii and reach), width (the switch
+-- on their centres' distance, over the last width of that; 0: none),
+-- rlist, skin; nc (cells a side, at most); start (the box to start in),
+-- side (the lattice's), stride (bodies to lattice sites: coprime to
+-- count); c1 c2 c3 (the first body of kinds 1, 2, 3)
+params = shader.struct "MdParams" [_f "dt" shader.f32, _f "temp" shader.f32, _f "gamma" shader.f32, _f "ens" shader.i32 \
+  , _f "pset" shader.f32, _f "boxT" shader.f32, _f "count" shader.i32, _f "kMax" shader.i32, _f "nterm" shader.i32 \
+  , _f "dim" shader.i32, _f "reach" shader.f32, _f "width" shader.f32, _f "rlist" shader.f32, _f "skin" shader.f32 \
+  , _f "nc" shader.i32, _f "start" shader.f32, _f "side" shader.i32, _f "stride" shader.i32 \
+  , _f "c1" shader.i32, _f "c2" shader.i32, _f "c3" shader.i32, _f "seed" shader.f32]
+-- | The system's state, one: box (its side, as the bodies are), scale
+-- and vscale (the barostat's, for the next step's end); pres (the step's
+-- pressure), presAvg (over about 100 steps); temp, trot (translational,
+-- rotational temperature); vir, u (sums); maxd (the furthest a body has
+-- moved since the neighbours were found); missed (steps on which that was
+-- more than half the skin); pairs (within reach, this step); seed; steps
+-- (as a number) and tick (as an integer: the random numbers' counter)
+state = shader.struct "MdState" [_f "box" shader.f32, _f "scale" shader.f32, _f "vscale" shader.f32, _f "pres" shader.f32 \
+  , _f "presAvg" shader.f32, _f "temp" shader.f32, _f "trot" shader.f32, _f "vir" shader.f32, _f "u" shader.f32 \
+  , _f "maxd" shader.f32, _f "missed" shader.f32, _f "pairs" shader.f32, _f "seed" shader.f32, _f "steps" shader.f32, _f "tick" shader.i32]
+-- | A pair's term: f (force on the body, xyz; w its energy), t (torque,
+-- xyz; w its share of the virial)
+term = shader.struct "Term" [_f "f" _v4, _f "t" _v4]
+-- (sums: a (sum m v^2, sum L_k^2 / I_k, virial, energy), b (largest
+-- displacement squared, pairs, bodies, 0))
+red = shader.struct "Red" [_f "a" _v4, _f "b" _v4]
+size = shader.struct "Size" [_f "n" shader.i32, _f "pad" shader.i32]
+key = shader.struct "Key" [_f "k" shader.i32, _f "i" shader.i32]
+pass = shader.struct "Pass" [_f "kk" shader.i32, _f "jj" shader.i32]
+
+-- ── Vectors and quaternions (GPU and CPU alike) ─────────────────
+
+v3 x y z = (x = x; y = y; z = z)
+xyz v = (x = v.x; y = v.y; z = v.z)
+v4 v w = (x = v.x; y = v.y; z = v.z; w = w)
+zero3 = v3 0.0 0.0 0.0
+zero4 = (x = 0.0; y = 0.0; z = 0.0; w = 0.0)
+dot3 a b = a.x * b.x + a.y * b.y + a.z * b.z
+dot4 a b = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+cross3 a b = v3 (a.y * b.z - a.z * b.y) (a.z * b.x - a.x * b.z) (a.x * b.y - a.y * b.x)
+sc3 v k = v3 (v.x * k) (v.y * k) (v.z * k)
+sc4 v k = (x = v.x * k; y = v.y * k; z = v.z * k; w = v.w * k)
+add4 a b = (x = a.x + b.x; y = a.y + b.y; z = a.z + b.z; w = a.w + b.w)
+qmul a b = (x = a.w * b.x + b.w * a.x + a.y * b.z - a.z * b.y; y = a.w * b.y + b.w * a.y + a.z * b.x - a.x * b.z \
+  ; z = a.w * b.z + b.w * a.z + a.x * b.y - a.y * b.x; w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+conj q = (x = 0.0 - q.x; y = 0.0 - q.y; z = 0.0 - q.z; w = q.w)
+-- | v turned by q (into the world from the body's frame)
+rotate q v = xyz (qmul (qmul q (v4 v 0.0)) (conj q))
+-- | v turned by q's inverse (into the body's frame)
+unrotate q v = rotate (conj q) v
+-- (the body frame's angular momentum of q, p: 1/2 q* p over |q|^2, so the
+-- same for q and p scaled together)
+bodyL q p = sc3 (xyz (qmul (conj q) p)) (0.5 / dot4 q q)
+
+-- ── Numbers ─────────────────────────────────────────────────────
+
+fract x = x - floor x
+-- (PCG: a 32-bit hash, the same on the CPU and the GPU)
+pcg v =
+  s = v * 747796405 + 2891336453
+  w = bitXor (shader.shr s (shader.shr s 28 + 4)) s * 277803737
+  bitXor (shader.shr w 22) w
+-- (a number in (0, 1): counter-based, from body i, step tick and draw k,
+-- each at least 0; the steps' ticks from 0, the start's from 10^8)
+uniformAt i tick k = (float (shader.shr (pcg (pcg (shader.uint i) + shader.uint (tick * 16 + k))) 8) + 0.5) / 16777216.0
+-- (a normal number, mean 0 and variance 1: Box and Muller)
+gaussAt i tick k = m.sqrt (0.0 - 2.0 * m.log (uniformAt i tick (2 * k))) * m.cos (6.2831853 * uniformAt i tick (2 * k + 1))
+-- (floor x as an integer, x >= 0)
+floorInt x = shader.int x
+clampI x lo hi = if (x < lo) lo (if (x > hi) hi x)
+-- (d to its nearest image in a box of side L: z too, 0 in 2D)
+nearest bx d = v3 (d.x - bx * round (d.x / bx)) (d.y - bx * round (d.y / bx)) (d.z - bx * round (d.z / bx))
+wrapped bx p = v3 (p.x - bx * floor (p.x / bx)) (p.y - bx * floor (p.y / bx)) (p.z - bx * floor (p.z / bx))
+
+-- ── Pairs ───────────────────────────────────────────────────────
+
+-- (a thread a term: t = (i kMax + s) nterm + c, c the term of body i's
+-- pair with its neighbour in slot s. term b pr me o d c gives the term's
+-- force and torque on me and its energy (the pair's whole: each body
+-- takes half), (f; t; u), o's centre at me's + d; zero beyond reach, and
+-- switched over the last width of it, the switch's force from the
+-- energy: each term alike, so the pair's sum is switched)
+termOf model t b =
+  pr = b.params 0
+  st = b.state 0
+  q = t / pr.nterm
+  c = t % pr.nterm
+  i = q / pr.kMax
+  j = b.nbr q
+  me = b.bodies i
+  o = b.bodies (if (j < 0) i j)
+  d = nearest st.box (xyz o.pos - xyz me.pos)
+  r2 = dot3 d d
+  bound = (b.kinds me.kind).geo.x + (b.kinds o.kind).geo.x + pr.reach
+  near = j >= 0 && r2 < bound * bound
+  if near (_switched pr d r2 bound (model b pr me o d c)) (f = zero4; t = zero4)
+_switched pr d r2 bound e =
+  r = m.sqrt r2
+  wd = pr.width
+  x = if (wd > 0.0) ((r - (bound - wd)) / wd) (0.0 - 1.0)
+  sw = if (x <= 0.0) 1.0 (1.0 - x * x * x * (10.0 - 15.0 * x + 6.0 * x * x))
+  dsw = if (x <= 0.0) 0.0 (0.0 - 30.0 * x * x * (1.0 - x) * (1.0 - x) / wd)
+  f = sc3 e.f sw + sc3 d (e.u * dsw / m.max r 0.000001)
+  (f = v4 f (0.5 * sw * e.u); t = v4 (sc3 e.t sw) (0.0 - 0.5 * dot3 d f))
+
+-- ── The step ────────────────────────────────────────────────────
+
+-- body i a step later (BAOAB), and scaled by the barostat at its end
+move i b =
+  pr = b.params 0
+  st = b.state 0
+  me = b.bodies i
+  k = b.kinds me.kind
+  mass = k.inertia.w
+  dt = pr.dt
+  bound0 = k.geo.x + pr.reach
+  go s f t n =
+    r = _slot b pr st me i (if (s < pr.kMax) s 0) bound0 f t n
+    if (s >= pr.kMax) (f = f; t = t; n = n) (go (s + 1) r.f r.t r.n)
+  sum = go 0 zero4 zero4 0.0
+  -- (B: the kick, a whole step's: the halves of two steps together)
+  v0 = xyz me.vel + sc3 (xyz sum.f) (dt / mass)
+  p0 = add4 me.p (sc4 (qmul me.q (v4 (_kept k.inertia (unrotate me.q (xyz sum.t))) 0.0)) (2.0 * dt))
+  -- (A: half a drift)
+  r1 = _freely k.inertia (0.5 * dt) (q = me.q; p = p0)
+  x1 = xyz me.pos + sc3 v0 (0.5 * dt)
+  -- (O: the thermostat, exact)
+  c = m.exp (0.0 - pr.gamma * dt)
+  sv = m.sqrt ((1.0 - c * c) * pr.temp / mass)
+  tk = st.tick
+  z3 = if (pr.dim == 3) 1.0 0.0
+  v1 = v3 (c * v0.x + sv * gaussAt i tk 0) (c * v0.y + sv * gaussAt i tk 1) (c * v0.z + z3 * sv * gaussAt i tk 2)
+  l0 = bodyL r1.q r1.p
+  l1 = v3 (_ou k.inertia.x c pr.temp l0.x (gaussAt i tk 3)) (_ou k.inertia.y c pr.temp l0.y (gaussAt i tk 4)) (_ou k.inertia.z c pr.temp l0.z (gaussAt i tk 5))
+  p1 = sc4 (qmul r1.q (v4 l1 0.0)) 2.0
+  -- (A: the other half)
+  r2 = _freely k.inertia (0.5 * dt) (q = r1.q; p = p1)
+  x2 = x1 + sc3 v1 (0.5 * dt)
+  -- (q and p scaled together: the motion does not depend on their scale,
+  -- so rounding in it cannot change the energy)
+  kn = 1.0 / m.sqrt (dot4 r2.q r2.q)
+  qn = sc4 r2.q kn
+  bx = st.box * st.scale
+  (pos = v4 (wrapped bx (sc3 x2 st.scale)) 0.0; vel = v4 (sc3 v1 st.vscale) 0.0; q = qn; p = sc4 r2.p kn \
+  ; aux = (x = sum.t.w; y = sum.f.w; z = sum.n; w = 0.0); kind = me.kind)
+-- (slot s's pair: its terms added to f and t, if within reach; n counts
+-- the pairs within reach. Loops are local: the buffers b cannot be a
+-- loop's variable)
+_slot b pr st me i s bound0 f t n =
+  q = i * pr.kMax + s
+  j = b.nbr q
+  o = b.bodies (if (j < 0) i j)
+  d = nearest st.box (xyz o.pos - xyz me.pos)
+  bound = bound0 + (b.kinds o.kind).geo.x
+  near = j >= 0 && dot3 d d < bound * bound
+  go e f t = if (e >= pr.nterm) (f = f; t = t) (go (e + 1) (add4 f (b.terms (q * pr.nterm + e)).f) (add4 t (b.terms (q * pr.nterm + e)).t))
+  r = if near (go 0 f t) (f = f; t = t)
+  (f = r.f; t = r.t; n = if near (n + 1.0) n)
+-- (a torque's components about axes with no moment left out)
+_kept mi t = v3 (if (mi.x > 0.0) t.x 0.0) (if (mi.y > 0.0) t.y 0.0) (if (mi.z > 0.0) t.z 0.0)
+-- (L_k's Ornstein-Uhlenbeck step: exact; 0 about an axis with no moment)
+_ou mi c temp l g = if (mi > 0.0) (c * l + m.sqrt ((1.0 - c * c) * mi * temp) * g) 0.0
+-- (free rotation for h: NO_SQUISH, about z, y, x, y, z)
+_freely mi h r = _rz mi h (_ry mi h (_rx mi h (_ry mi h (_rz mi h r))))
+_rz mi h r = if (mi.z > 0.0) (_turn r (0.5 * h) mi.z (\a -> (x = a.y; y = 0.0 - a.x; z = a.w; w = 0.0 - a.z))) r
+_ry mi h r = if (mi.y > 0.0) (_turn r (0.5 * h) mi.y (\a -> (x = 0.0 - a.z; y = a.w; z = a.x; w = 0.0 - a.y))) r
+_rx mi h r = if (mi.x > 0.0) (_turn r h mi.x (\a -> (x = a.w; y = a.z; z = 0.0 - a.y; w = 0.0 - a.x))) r
+_turn r h ik perm =
+  pp = perm r.p
+  qq = perm r.q
+  -- (over |q|^2: the same for q and p scaled together, as rounding does)
+  phi = 0.25 / ik * dot4 r.p qq / dot4 r.q r.q
+  co = m.cos (h * phi)
+  si = m.sin (h * phi)
+  (q = add4 (sc4 r.q co) (sc4 qq si); p = add4 (sc4 r.p co) (sc4 pp si))
+
+-- ── Sums over the bodies ────────────────────────────────────────
+
+-- (the first: 64 bodies a thread, with their displacements from ref)
+reduce0 t b =
+  pr = b.params 0
+  st = b.state 0
+  go i acc = if (i >= 64 || t * 64 + i >= pr.count) acc (go (i + 1) (_redAdd acc (_redOf b pr st (t * 64 + i))))
+  go 0 _red0
+_redOf b pr st i =
+  me = b.bodies i
+  k = b.kinds me.kind
+  v = xyz me.vel
+  l = bodyL me.q me.p
+  mi = k.inertia
+  rot = (if (mi.x > 0.0) (l.x * l.x / mi.x) 0.0) + (if (mi.y > 0.0) (l.y * l.y / mi.y) 0.0) + (if (mi.z > 0.0) (l.z * l.z / mi.z) 0.0)
+  dd = nearest st.box (xyz me.pos - xyz (b.ref i))
+  (a = (x = k.inertia.w * dot3 v v; y = rot; z = me.aux.x; w = me.aux.y); b = (x = dot3 dd dd; y = me.aux.z; z = 1.0; w = 0.0))
+_red0 = (a = zero4; b = zero4)
+_redAdd p q = (a = add4 p.a q.a; b = (x = m.max p.b.x q.b.x; y = p.b.y + q.b.y; z = p.b.z + q.b.z; w = 0.0))
+-- (the rest: 64 partial sums a thread, of n)
+reduceN t b =
+  n = (b.size 0).n
+  go i acc = if (i >= 64 || t * 64 + i >= n) acc (go (i + 1) (_redAdd acc (b.part (t * 64 + i))))
+  go 0 _red0
+
+-- the state after a step: the box as the bodies now are, the pressure
+-- and temperatures, and the barostat's scale for the next step
+nextState t b =
+  pr = b.params 0
+  st = b.state 0
+  r = b.part 0
+  bx = st.box * st.scale
+  dim = float pr.dim
+  vol = if (pr.dim == 3) (bx * bx * bx) (bx * bx)
+  nb = m.max r.b.z 1.0
+  p = (r.a.x + r.a.z) / (dim * vol)
+  nrot = if (pr.dim == 3) 3.0 1.0
+  de = 0.0 - baroK * (pr.pset - p - pr.temp / vol) * pr.dt + m.sqrt (2.0 * pr.temp * baroK * pr.dt / vol) * gaussAt pr.count st.tick 0
+  sn = if (pr.ens == 1) (m.exp (m.max (m.min de 0.004) (0.0 - 0.004) / dim)) (m.max (m.min (pr.boxT / bx) 1.0002) 0.9998)
+  (box = bx; scale = sn; vscale = if (pr.ens == 1) (1.0 / sn) 1.0; pres = p; presAvg = if (st.steps < 1.0) p (0.99 * st.presAvg + 0.01 * p) \
+  ; temp = r.a.x / (dim * nb); trot = r.a.y / (nrot * nb); vir = r.a.z; u = r.a.w \
+  ; maxd = m.sqrt r.b.x; missed = st.missed + (if (2.0 * m.sqrt r.b.x > pr.skin) 1.0 0.0); pairs = r.b.y; seed = st.seed; steps = st.steps + 1.0; tick = st.tick + 1)
+-- (beta / tau: how fast the box answers the pressure)
+baroK = 0.02
+
+-- ── Neighbours ──────────────────────────────────────────────────
+
+-- (cells a side: as many as fit rlist, at most nc)
+cellsOf pr st = clampI (floorInt (st.box / pr.rlist)) 1 pr.nc
+_cellOf pr st n p =
+  w = wrapped st.box p
+  _cell1 st n w.x + n * (_cell1 st n w.y + (if (pr.dim == 3) (n * _cell1 st n w.z) 0))
+_cell1 st n x = clampI (floorInt (x / st.box * float n)) 0 (n - 1)
+_wrapI a n = (a % n + n) % n
+-- (each body's cell and itself; past count, last)
+keyOf t b =
+  pr = b.params 0
+  st = b.state 0
+  n = cellsOf pr st
+  (k = if (t < pr.count) (_cellOf pr st n (xyz (b.bodies t).pos)) 1000000000; i = t)
+-- (a pass of the bitonic sort: kk the blocks' size, jj the partner's
+-- distance; ascending blocks where t / kk is even)
+sorted t b =
+  ps = b.pass 0
+  l = if ((t / ps.jj) % 2 == 0) (t + ps.jj) (t - ps.jj)
+  x = b.keys t
+  y = b.keys l
+  up = (t / ps.kk) % 2 == 0
+  less = x.k < y.k || (x.k == y.k && x.i < y.i)
+  mine = if (t < l) (if up less (not less)) (if up (not less) less)
+  if mine x y
+-- (the first sorted body in cell c or later: a binary search; past the
+-- cells, count)
+startOf c b =
+  pr = b.params 0
+  st = b.state 0
+  n = cellsOf pr st
+  cells = if (pr.dim == 3) (n * n * n) (n * n)
+  go lo hi = if (lo >= hi) lo (if ((b.keys ((lo + hi) / 2)).k < c) (go ((lo + hi) / 2 + 1) hi) (go lo ((lo + hi) / 2)))
+  if (c > cells) pr.count (go 0 pr.count)
+-- (body i's neighbour s: the s-th body within rlist in its cell and those
+-- around it (each once: fewer than 3 cells a side, all of them), or -1)
+neighbour t b =
+  pr = b.params 0
+  st = b.state 0
+  i = t / pr.kMax
+  s = t % pr.kMax
+  n = cellsOf pr st
+  me = xyz (b.bodies i).pos
+  w = wrapped st.box me
+  span = if (n >= 3) 3 n
+  lo = if (n >= 3) (0 - 1) 0
+  offs = if (pr.dim == 3) (span * span * span) (span * span)
+  cz = if (pr.dim == 3) (_cell1 st n w.z) 0
+  rl2 = pr.rlist * pr.rlist
+  cx = _cell1 st n w.x
+  cy = _cell1 st n w.y
+  -- (o: the next cell around; at: the next body in this one, to: its
+  -- end; cnt: found so far)
+  go o at to cnt =
+    j = (b.keys (if (at < to) at 0)).i
+    d = nearest st.box (xyz (b.bodies j).pos - me)
+    hit = at < to && j /= i && dot3 d d < rl2
+    cell = _around pr n cx cy cz span lo o
+    if (at < to) (if (hit && cnt == s) j (go o (at + 1) to (if hit (cnt + 1) cnt))) \
+      (if (o >= offs) (0 - 1) (go (o + 1) (b.start cell) (b.start (cell + 1)) cnt))
+  go 0 0 0 0
+-- (the cell offset o from (cx, cy, cz))
+_around pr n cx cy cz span lo o = _wrapI (cx + lo + o % span) n + n * (_wrapI (cy + lo + (o / span) % span) n \
+  + (if (pr.dim == 3) (n * _wrapI (cz + lo + o / (span * span)) n) 0))
+-- (where each body was when its neighbours were found)
+refOf i b = (b.bodies i).pos
+
+-- ── At the start ────────────────────────────────────────────────
+
+-- body i: on a square (cubic) lattice, its site scattered (stride), its
+-- kind by its index (c1 c2 c3), turned at random (uniformly; in 2D about
+-- z), moving and turning at the temperature
+spawn i b =
+  pr = b.params 0
+  site = (i * pr.stride) % pr.count
+  sd = pr.side
+  a = pr.start / float sd
+  three = pr.dim == 3
+  px = (float (site % sd) + 0.5) * a
+  py = (float ((site / sd) % sd) + 0.5) * a
+  pz = if three ((float (site / (sd * sd)) + 0.5) * a) 0.0
+  -- (the random numbers' counter: past the steps', from the seed)
+  s0 = 100000000 + floorInt (pr.seed * 1000.0)
+  ki = if (i >= pr.c3) 3 (if (i >= pr.c2) 2 (if (i >= pr.c1) 1 0))
+  k = b.kinds ki
+  mass = k.inertia.w
+  sv = m.sqrt (pr.temp / mass)
+  z3 = if three 1.0 0.0
+  -- (a uniform rotation: Shoemake; in 2D, about z)
+  u1 = uniformAt i s0 12
+  u2 = 6.2831853 * uniformAt i s0 13
+  u3 = 6.2831853 * uniformAt i s0 14
+  q = if three (x = m.sqrt (1.0 - u1) * m.sin u2; y = m.sqrt (1.0 - u1) * m.cos u2; z = m.sqrt u1 * m.sin u3; w = m.sqrt u1 * m.cos u3) \
+    (x = 0.0; y = 0.0; z = m.sin (0.5 * u2); w = m.cos (0.5 * u2))
+  mi = k.inertia
+  l = v3 (_ou mi.x 0.0 pr.temp 0.0 (gaussAt i s0 3)) (_ou mi.y 0.0 pr.temp 0.0 (gaussAt i s0 4)) (_ou mi.z 0.0 pr.temp 0.0 (gaussAt i s0 5))
+  (pos = (x = px; y = py; z = pz; w = 0.0); vel = (x = sv * gaussAt i s0 0; y = sv * gaussAt i s0 1; z = z3 * sv * gaussAt i s0 2; w = 0.0) \
+  ; q = q; p = sc4 (qmul q (v4 l 0.0)) 2.0; aux = zero4; kind = ki)
+-- the state at the start
+startState t b =
+  pr = b.params 0
+  (box = pr.start; scale = 1.0; vscale = 1.0; pres = 0.0; presAvg = 0.0; temp = pr.temp; trot = pr.temp; vir = 0.0; u = 0.0 \
+  ; maxd = 0.0; missed = 0.0; pairs = 0.0; seed = pr.seed; steps = 0.0; tick = 0)
+
+-- ── The kernels ─────────────────────────────────────────────────
+
+_pin = [_f "params" params]
+_pst = [_f "params" params, _f "state" state]
+spawnK = scene.labelled "start" (scene.kernel [_f "params" params, _f "kinds" kind] spawn)
+startStateK = scene.labelled "start" (scene.kernel _pin startState)
+moveK = scene.labelled "move" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32, _f "terms" term]) move)
+reduce0K = scene.labelled "sums" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "ref" _v4]) reduce0)
+reduceNK = scene.labelled "sums" (scene.kernel [_f "size" size, _f "part" red] reduceN)
+stateK = scene.labelled "sums" (scene.kernel (concat _pst [_f "part" red]) nextState)
+keyK = scene.labelled "cells" (scene.kernel (concat _pst [_f "bodies" body]) keyOf)
+sortK = scene.labelled "cells" (scene.kernel [_f "pass" pass, _f "keys" key] sorted)
+startK = scene.labelled "cells" (scene.kernel (concat _pst [_f "keys" key]) startOf)
+nbrK = scene.labelled "neighbours" (scene.kernel (concat _pst [_f "bodies" body, _f "keys" key, _f "start" shader.i32]) neighbour)
+refK = scene.labelled "neighbours" (scene.kernel [_f "bodies" body] refOf)
+-- | The buffers a terms' kernel reads: a model's kernel is made in this
+-- file (see Models), with its functions
+termIns = [_f "params" params, _f "state" state, _f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32]
+
+-- ── The system, on the CPU ──────────────────────────────────────
+
+-- | A system's sizes from its settings s: count, dim, kMax, nterm,
+-- rlist, start (box): the sort's length (a power of two) and passes,
+-- the cells' most, and the sums' sizes
+plan s =
+  pw = _pow2 s.count 1
+  ncMax = m.max 1 (_fit (s.start * 1.5) s.rlist 0)
+  cells = if (s.dim == 3) (ncMax * ncMax * ncMax) (ncMax * ncMax)
+  s <- (pow = pw; passes = _passes pw; nc = ncMax; cells = cells; sums = _sums s.count)
+_pow2 n p = if (p >= n) p (_pow2 n (2 * p))
+_fit len0 r k = if (float (k + 1) * r > len0) k (_fit len0 r (k + 1))
+_passes pw = _l.flatMap (\kk -> map (\jj -> (kk = kk; jj = jj)) (_halves (kk / 2))) (_doubles 2 pw)
+_doubles k pw = if (k > pw) [] (Cons k (_doubles (2 * k) pw))
+_halves j = if (j < 1) [] (Cons j (_halves (j / 2)))
+-- (each sum's length: n / 64, rounded up, to 1)
+_sums n = if (n <= 1) [] (Cons ((n + 63) / 64) (_sums ((n + 63) / 64)))
+
+-- | Effects (w -> Nothing) that set a system up: its parameters (pr, a
+-- record of params' fields), kinds, the sort's passes, the bodies spawned
+-- into "md.a" and the state into "md.s", and the neighbours found
+setup sys pr kinds = Cons (\w -> _setup w sys pr kinds) (rebuild sys "md.a" "md.s")
+_setup w sys pr kinds =
+  _ = scene.buffer w sys.id "md.params" params [pr]
+  _ = scene.buffer w sys.id "md.kinds" kind kinds
+  _ = map (\k -> scene.buffer w sys.id ("md.pass" + toString k) pass [default (kk = 2; jj = 1) (_l.at sys.passes k)]) (range 0 (len sys.passes))
+  _ = map (\k -> scene.buffer w sys.id ("md.size" + toString k) size [(n = _sizeIn sys k; pad = 0)]) (range 0 (len sys.sums))
+  _ = scene.run w sys.id spawnK (from = (params = "md.params"; kinds = "md.kinds"); out = "md.a"; n = sys.count)
+  _ = scene.run w sys.id startStateK (from = (params = "md.params"); out = "md.s"; n = 1)
+  Nothing
+-- (sum k's input length: count for the first)
+_sizeIn sys k = if (k == 0) sys.count (default 1 (_l.at sys.sums (k - 1)))
+-- | Parameters changed (pr: the whole record)
+given sys pr = \w -> _given w sys pr
+_given w sys pr =
+  _ = scene.buffer w sys.id "md.params" params [pr]
+  Nothing
+-- | Effects finding the neighbours of bodies a (state s)
+rebuild sys a s = [\w -> _rebuild w sys a s]
+_rebuild w sys a s =
+  from = (params = "md.params"; state = s)
+  _ = scene.run w sys.id keyK (from = from <- (bodies = a); out = "md.k0"; n = sys.pow)
+  _ = map (\k -> scene.run w sys.id sortK (from = (pass = "md.pass" + toString k; keys = if (k % 2 == 0) "md.k0" "md.k1"); out = if (k % 2 == 0) "md.k1" "md.k0"; n = sys.pow)) (range 0 (len sys.passes))
+  keys = if (len sys.passes % 2 == 0) "md.k0" "md.k1"
+  _ = scene.run w sys.id startK (from = from <- (keys = keys); out = "md.start"; n = sys.cells + 2)
+  _ = scene.run w sys.id nbrK (from = from <- (bodies = a; keys = keys; start = "md.start"); out = "md.nbr"; n = sys.count * sys.kMax)
+  _ = scene.run w sys.id refK (from = (bodies = a); out = "md.ref"; n = sys.count)
+  Nothing
+-- | Effects of a step from bodies a, state s to b, t: the model's terms
+-- (its kernel tk; ins adds its own buffers to the names given it), the
+-- move, the sums, the state
+step sys tk ins a s b t = \w -> _step w sys tk ins a s b t
+_step w sys tk ins a s b t =
+  from = (params = "md.params"; state = s)
+  _ = scene.run w sys.id tk (from = ins (from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr")); out = "md.terms"; n = sys.count * sys.kMax * sys.nterm)
+  _ = scene.run w sys.id moveK (from = from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr"; terms = "md.terms"); out = b; n = sys.count)
+  _ = scene.run w sys.id reduce0K (from = from <- (bodies = b; kinds = "md.kinds"; ref = "md.ref"); out = "md.r0"; n = default 1 (_l.at sys.sums 0))
+  _ = map (\k -> scene.run w sys.id reduceNK (from = (size = "md.size" + toString k; part = "md.r" + toString (k - 1)); out = "md.r" + toString k; n = default 1 (_l.at sys.sums k))) (range 1 (len sys.sums))
+  _ = scene.run w sys.id stateK (from = from <- (part = "md.r" + toString (m.max 0 (len sys.sums - 1))); out = t; n = 1)
+  Nothing
+
+-- ── Models (here, with the kernels: a kernel's functions are compiled
+-- with it only from its own file) ──────────────────────────────
+
+-- Lennard-Jones points: cut at reach, shifted to 0 there
+lj b pr me o d c =
+  r2 = m.max (dot3 d d) 0.25
+  s6 = 1.0 / (r2 * r2 * r2)
+  rc2 = pr.reach * pr.reach
+  sc = 1.0 / (rc2 * rc2 * rc2)
+  -- (-dU/dr / r)
+  fr = 24.0 * s6 * (2.0 * s6 - 1.0) / r2
+  (f = sc3 d (0.0 - fr); t = zero3; u = 4.0 * (s6 * s6 - s6) - 4.0 * (sc * sc - sc))
+ljTerms t b = termOf lj t b
+ljK = scene.labelled "terms" (scene.kernel termIns ljTerms)
+
+-- | The steps between neighbour lists, from a state st read since steps
+-- after a list was made: as many as keep the largest displacement under
+-- 0.3 of the skin at the rate seen (1 to 50), halved after a miss
+-- (missed above missed0, the count at the read before)
+retune every since missed0 st skin =
+  rate = st.maxd / float (m.max 1 since)
+  aim = if (rate > 0.0) (floorTo (0.3 * skin / rate)) 50
+  if (st.missed > missed0) (m.max 1 (every / 2)) (clampI aim 1 50)
+floorTo x = if (x >= 50.0) 50 (_floorTo x 0)
+_floorTo x k = if (float (k + 1) > x) k (_floorTo x (k + 1))
+-- | A frame's effects: pairs of steps (a to b, b to a) with the neighbour
+-- lists made before a pair when since (steps since one) reaches every; and
+-- since after them
+scheduled sys tk ins every since pairs =
+  if (pairs <= 0) (effects = []; since = since) (_scheduled sys tk ins every since pairs)
+_scheduled sys tk ins every since pairs =
+  rb = since + 2 > every
+  since1 = if rb 2 (since + 2)
+  rest = scheduled sys tk ins every since1 (pairs - 1)
+  (effects = concat (if rb (rebuild sys "md.a" "md.s") []) (Cons (step sys tk ins "md.a" "md.s" "md.b" "md.t") (Cons (step sys tk ins "md.b" "md.t" "md.a" "md.s") rest.effects)); since = rest.since)
