@@ -4,11 +4,13 @@
 -- dynamics; rotations by NO_SQUISH, each body in its principal frame with
 -- its three principal moments; cell and neighbour lists), at a packing
 -- fraction (NVT) or a pressure (NPT). A pair of bodies feels DEM
--- (Spellings et al. 2016, in 3D): Lennard-Jones (sigma = epsilon = 1) of
--- the distance from each vertex of one to each face of the other, both
--- ways, and between each pair of their edges; cut at 2.5 and shifted, or
--- WCA. Mass is volume (density 1), and each moment of inertia that
--- density's.
+-- the volume model (the default): Lennard-Jones material (sigma = epsilon
+-- = 1, density rho) integrated over both bodies' volumes, cut smoothly at
+-- rc (see The volume model); or DEM (Spellings et al. 2016, in 3D):
+-- Lennard-Jones of the distance from each vertex of one to each face of
+-- the other, both ways, and between each pair of their edges, cut at 2.5
+-- and shifted, or WCA. Mass is the core's volume (density 1), and each
+-- moment of inertia that density's.
 --
 -- Drawn as spheropolyhedra (the core rounded by DEM's skin, as plato
 -- draws them), or as spheres of a chosen radius; opaque, or additively
@@ -40,32 +42,47 @@ phi = 0.3
 -- packing fraction counts them)
 skin = 0.5612310
 wcaCut = 1.122462
+-- (the volume model: its cut, rho^2 (as two cubes face to face bond as
+-- with rc 2.5 and rho^2 4: -7.3), and its skin: half the gap at which two
+-- cubes face to face bond best, 0.75 (two half-spaces of LJ stuff are
+-- closest at that); h0, the quadrature's pieces' size: tools/volume.py)
+rcV = 2.0
+rho2V = 4.914
+skinV = 0.375
+h0V = 2.0
+models = ["volume", "DEM"]
+skinOf model = if (model == 0) skinV skin
 listSkin = 0.4
 
 -- ── On the GPU ──────────────────────────────────────────────────
 
--- (the model's one buffer, geo (WebGPU's kernels get 8 storage buffers:
+-- (the models' one buffer, geo (WebGPU's kernels get 8 storage buffers:
 -- mdlib's take 6), of vec4s: at k < 4, kind k's poly (its first face and
 -- how many, first edge and how many); at 4, att (1 with attraction),
--- rcut, nvMax and neMax (the most vertices and edges of a kind: a pair's
--- terms are nvMax + neMax); at 5, where the faces, edges and face indices
--- start; from 8, the kinds' vertices (body frame: xyz), each kind's after
--- the others'. Then the faces, two each (n: the outward normal, w its
--- plane's offset n . x; then s c: where its vertices' indices start, how
--- many, counterclockwise seen from outside), the edges (vertices a b) and
--- the face indices (x).)
+-- rcut (DEM's), nvMax and neMax (the most vertices and edges of a kind:
+-- DEM's pair has nvMax + neMax terms); at 5, where the faces, edges, face
+-- indices and quadrature points start; at 6, the volume model's psi_c (a
+-- b c) and rho^2; at 7, its rc, att and nfMax (its pair's terms are
+-- nfMax^2); from 8, the kinds' vertices (body frame:
+-- xyz), each kind's after the others'. Then the faces, three each (n: the
+-- outward normal, w its plane's offset n . x; then s c: where its
+-- vertices' indices start, how many, counterclockwise seen from outside,
+-- and where its quadrature points start, how many; then its centroid
+-- (xyz) and radius (w)), the edges (vertices a b), the face indices (x)
+-- and the faces' quadrature points (body frame: xyz, w their weight).)
 termIns = concat mdl.termIns [shader.field "geo" (shader.vec 4)]
 vBase = 8
 _ix x = mdl.floorInt (x + 0.5)
 spOf b lam =
   g = b.geo 4
   o = b.geo 5
-  (att = g.x; rcut = g.y; lam = lam; nvMax = _ix g.z; neMax = _ix g.w; fOff = _ix o.x; eOff = _ix o.y; iOff = _ix o.z)
+  (att = g.x; rcut = g.y; lam = lam; nvMax = _ix g.z; neMax = _ix g.w; fOff = _ix o.x; eOff = _ix o.y; iOff = _ix o.z; nOff = _ix o.w)
 vertOf b v = xyz (b.geo (vBase + v))
 faceOf b sp fi =
-  n = b.geo (sp.fOff + 2 * fi)
-  sc = b.geo (sp.fOff + 2 * fi + 1)
-  (n = n; s = _ix sc.x; c = _ix sc.y)
+  n = b.geo (sp.fOff + 3 * fi)
+  sc = b.geo (sp.fOff + 3 * fi + 1)
+  cr = b.geo (sp.fOff + 3 * fi + 2)
+  (n = n; s = _ix sc.x; c = _ix sc.y; q0 = _ix sc.z; nq = _ix sc.w; cen = xyz cr; rad = cr.w)
 fidxOf b sp i = _ix (b.geo (sp.iOff + i)).x
 edgeOf b sp e =
   g = b.geo (sp.eOff + e)
@@ -225,6 +242,179 @@ _vf b sp me o d ki kj pi pj c =
   (f = one.f + two.f; t = one.t + two.t; u = one.u + two.u)
 _ee b sp me o d pi pj e = if (e < pi.ne) (edgeEdges b sp me.q o.q d pi pj e) _none
 
+-- ── The volume model ────────────────────────────────────────────
+
+-- Two bodies of Lennard-Jones material (density rho) interact by
+--
+--   U = rho^2 int_Vi int_Vj phi_c(|x - y|) dV dV,
+--
+-- phi_c = -Laplacian psi_c, psi_c(r) = 4 (att r^-4 / 12 - r^-10 / 90) + a +
+-- b r^2 + c r^4 within rc (0 beyond; a b c make psi_c, psi_c', psi_c'' 0
+-- at rc): phi_c is LJ (its r^-6 times att) less a constant and an r^2
+-- term, ending smoothly at rc. The divergence theorem twice (grad_x .
+-- grad_y psi(x - y) = -Laplacian psi) makes U a sum over face pairs:
+--
+--   U = rho^2 sum_F,G (n_F . n_G) int_F int_G psi_c(|x - y|) dA dA,
+--
+-- and faces farther than rc apart add exactly nothing. The inner integral,
+-- Phi_G(x) = int_G psi_c(|x - y|) dA_y, in polar coordinates about x's
+-- foot on G's plane: over G's edges, an integral over the angle (Gauss,
+-- split where the circle r = rc crosses the edge) of the radial integral,
+-- exact (frV); its gradient, along G's normal of the same kind, and in its
+-- plane minus psi_c around G's edges times their outward normals. The
+-- outer, over F: quadrature points fixed on F (the CPU's: quadNodes,
+-- triNodes), so the forces are the computed energy's own derivatives.
+-- Each pair once: the faces of the body of the lower index outer; the
+-- other's force the opposite, its torque what keeps the pair's angular
+-- momentum. (tools/volume.py: its prototype, and checks.)
+volOf b =
+  g = b.geo 6
+  h = b.geo 7
+  (a = g.x; b = g.y; c = g.z; rho2 = g.w; rc = h.x; att = h.y)
+psiV cf r =
+  i2 = 1.0 / (r * r)
+  i4 = i2 * i2
+  r2 = r * r
+  v = 4.0 * (cf.att * i4 / 12.0 - i4 * i4 * i2 / 90.0) + cf.a + cf.b * r2 + cf.c * r2 * r2
+  if (r >= cf.rc) 0.0 v
+-- (an antiderivative of r psi_c(r) (x), r <= rc, and psi_c(r) (y), r < rc,
+-- together: their powers shared)
+fpV cf r =
+  i2 = 1.0 / (r * r)
+  i4 = i2 * i2
+  r2 = r * r
+  (x = 4.0 * (i4 * i4 / 720.0 - cf.att * i2 / 24.0) + cf.a * r2 / 2.0 + cf.b * r2 * r2 / 4.0 + cf.c * r2 * r2 * r2 / 6.0 \
+  ; y = 4.0 * (cf.att * i4 / 12.0 - i4 * i4 * i2 / 90.0) + cf.a + cf.b * r2 + cf.c * r2 * r2)
+frV cf r =
+  i2 = 1.0 / (r * r)
+  i4 = i2 * i2
+  r2 = r * r
+  4.0 * (i4 * i4 / 720.0 - cf.att * i2 / 24.0) + cf.a * r2 / 2.0 + cf.b * r2 * r2 / 4.0 + cf.c * r2 * r2 * r2 / 6.0
+-- (Gauss-Legendre, 6 points on -1 1)
+gl6x q = if (q == 0) (0.0 - 0.9324695142) (if (q == 1) (0.0 - 0.6612093865) (if (q == 2) (0.0 - 0.2386191861) \
+  (if (q == 3) 0.2386191861 (if (q == 4) 0.6612093865 0.9324695142))))
+gl6w q = if (q == 0 || q == 5) 0.1713244924 (if (q == 1 || q == 4) 0.3607615730 0.4679139346)
+clampTo x lo hi = m.max lo (m.min x hi)
+-- Phi_G(x) (x) and its gradient (y z w): G face fi (in its body's frame,
+-- as x is). In G's plane, K(rho) rho-hat, rho K the radial integral F(R) -
+-- F(|h|), has divergence psi_c(sqrt(h^2 + rho^2)), so (the divergence
+-- theorem) Phi_G is a sum over G's edges of int_0^L (F(R(t)) - c) sd /
+-- rho(t)^2 dt: sd the foot's signed distance from the edge's line (+
+-- inside), rho(t) from the foot to the edge's point t. c is F at the
+-- face's nearest point to x: F(|h|) with the foot inside (K regular
+-- there), any constant with it outside (the edges' angles then sum to 0);
+-- so continuous, and the integrand smooth where the foot is near an edge
+-- (the angle about the foot, which this replaces, was not, and jumped).
+-- F(min(R, rc)) is C^3: no splitting at rc. Along G's normal the same with
+-- psi_c, times h; in its plane minus psi_c around the edges, outward.
+faceVol b sp cf x fi =
+  fc = faceOf b sp fi
+  n = xyz fc.n
+  h = dot3 n x - fc.n.w
+  p = x - sc3 n h
+  go1 k acc = if (k >= fc.c) acc (go1 (k + 1) (_edgeNear b sp fc n p k acc))
+  near = go1 0 (x = 1.0; y = 1.0e30; z = 0.0; w = 0.0)
+  rmin2 = if (near.x > 0.5) 0.0 near.y
+  r0 = m.min (m.sqrt (h * h + rmin2)) cf.rc
+  cc = fpV cf r0
+  c0 = cc.x
+  c1 = if (r0 >= cf.rc) 0.0 cc.y
+  go2 k acc = if (k >= fc.c) acc (go2 (k + 1) (_edgeVol b sp cf fc n h p c0 c1 k acc))
+  r = go2 0 (a = zero4; g = zero3)
+  g = r.g + sc3 n (h * r.a.y)
+  (x = r.a.x; y = g.x; z = g.y; w = g.z)
+_edgeAt b sp fc n p k =
+  a = vertOf b (fidxOf b sp (fc.s + k))
+  e = vertOf b (fidxOf b sp (fc.s + (if (k + 1 >= fc.c) 0 (k + 1))))
+  ab = e - a
+  ll = m.sqrt (dot3 ab ab)
+  u = sc3 ab (1.0 / ll)
+  mo = cross3 u n
+  (ll = ll; mo = mo; s = dot3 (p - a) u; sd = 0.0 - dot3 (p - a) mo)
+-- (whether the foot is inside every edge so far (x: 1, else 0), and its
+-- least distance squared from them (y))
+_edgeNear b sp fc n p k acc =
+  ed = _edgeAt b sp fc n p k
+  t = clampTo ed.s 0.0 ed.ll
+  d2 = (ed.s - t) * (ed.s - t) + ed.sd * ed.sd
+  (x = if (ed.sd < 0.0) 0.0 acc.x; y = m.min acc.y d2; z = 0.0; w = 0.0)
+_edgeVol b sp cf fc n h p c0 c1 k acc =
+  ed = _edgeAt b sp fc n p k
+  sm = clampTo ed.s 0.0 ed.ll
+  -- (two pieces, 0 .. sm and sm .. the end, six points each; in xi, where
+  -- t - s = d sinh xi, d = |sd|: the points graded toward the foot, as the
+  -- 1/rho^2 there needs, at every scale between |sd| and the edge's length)
+  d = m.max (m.abs ed.sd) 0.001
+  x0 = m.asinh ((0.0 - ed.s) / d)
+  x1 = m.asinh ((sm - ed.s) / d)
+  x2 = m.asinh ((ed.ll - ed.s) / d)
+  go q a = if (q >= 12) a (go (q + 1) (_edgeNode cf h ed d c0 c1 (if (q < 6) (0.5 * (x0 + x1)) (0.5 * (x1 + x2))) (if (q < 6) (0.5 * (x1 - x0)) (0.5 * (x2 - x1))) (q % 6) a))
+  one = go 0 zero4
+  (a = (x = acc.a.x + one.x; y = acc.a.y + one.y; z = 0.0; w = 0.0); g = acc.g - sc3 ed.mo one.z)
+_edgeNode cf h ed d c0 c1 mid half q acc =
+  xi = mid + half * gl6x q
+  u = d * m.sinh xi
+  rho2 = ed.sd * ed.sd + u * u
+  big = m.min (m.sqrt (h * h + rho2)) cf.rc
+  wq = half * gl6w q * d * m.cosh xi
+  wt = wq * ed.sd / m.max rho2 0.000000000001
+  -- (psi_c at min(R, rc) is psi_c at R: 0 beyond rc)
+  fp = fpV cf big
+  ps = if (big >= cf.rc) 0.0 fp.y
+  (x = acc.x + wt * (fp.x - c0); y = acc.y + wt * (ps - c1); z = acc.z + wq * ps; w = 0.0)
+
+-- term c of the pair of bodies i (me) and j (o, its centre at me's + d):
+-- face c / nfMax of the outer body's (the lower index's) against face c %
+-- nfMax of the inner's (a term a face pair: the kernel loops over the
+-- outer face's points and the inner face's edges, and no more)
+volModel b pr i j me o d c =
+  sp = spOf b 0.0
+  cf = volOf b
+  nfm = _ix (b.geo 7).z
+  fo = c / nfm
+  gi = c % nfm
+  mine = i < j
+  out = if mine me o
+  inn = if mine o me
+  po = polyOf b out.kind
+  pn = polyOf b inn.kind
+  -- (the outer's centre less the inner's)
+  doi = if mine (sc3 d (0.0 - 1.0)) d
+  r = if (fo < po.nf && gi < pn.nf) (_volFace b sp cf out.q inn.q doi (po.f0 + fo) (pn.f0 + gi)) _none
+  -- (me's: the outer's, or the opposite force, and the torque that keeps
+  -- the pair's angular momentum)
+  f = if mine r.f (sc3 r.f (0.0 - 1.0))
+  t = if mine r.t (sc3 r.t (0.0 - 1.0) - cross3 d r.f)
+  (f = f; t = t; u = r.u)
+-- outer face fi (its body turned qo) against inner face gi (turned qi),
+-- in the inner's frame: the outer's force and torque (about its centre),
+-- and the energy; nothing where the faces are as far as rc apart
+_volFace b sp cf qo qi doi fi gi =
+  fo = faceOf b sp fi
+  fg = faceOf b sp gi
+  co = mdl.unrotate qi doi
+  nf = mdl.unrotate qi (mdl.rotate qo (xyz fo.n))
+  cf0 = co + mdl.unrotate qi (mdl.rotate qo fo.cen)
+  dcc = cf0 - fg.cen
+  far = m.sqrt (dot3 dcc dcc) - fo.rad - fg.rad >= cf.rc
+  go k acc = if (k >= fo.nq) acc (go (k + 1) (_volNode b sp cf qo qi co nf gi (b.geo (sp.nOff + fo.q0 + k)) acc))
+  a = if far (u = 0.0; f = zero3; t = zero3) (go 0 (u = 0.0; f = zero3; t = zero3))
+  (f = sc3 (mdl.rotate qi a.f) cf.rho2; t = sc3 (mdl.rotate qi a.t) cf.rho2; u = cf.rho2 * a.u)
+-- one quadrature point of the outer face (body frame, w its weight)
+-- against the inner face
+_volNode b sp cf qo qi co nf gi nd acc =
+  x = co + mdl.unrotate qi (mdl.rotate qo (xyz nd))
+  _volPair b sp cf x (x - co) nf nd.w gi acc
+_volPair b sp cf x arm nf w gi ac =
+  fg = faceOf b sp gi
+  dc = x - fg.cen
+  far = m.sqrt (dot3 dc dc) - fg.rad >= cf.rc
+  pg = if far zero4 (faceVol b sp cf x gi)
+  ng = xyz fg.n
+  nn = dot3 nf ng
+  gr = v3 pg.y pg.z pg.w
+  (u = ac.u + w * nn * pg.x; f = ac.f - sc3 gr (w * nn); t = ac.t - sc3 (cross3 nf ng) (w * pg.x) - sc3 (cross3 arm gr) (w * nn))
+
 -- body i (from base: its kind's first) as drawn
 viewOfBody i0 b =
   st = b.state 0
@@ -244,7 +434,9 @@ viewOfBody i0 b =
 
 -- (named, so the kernels are compiled with the program)
 demTerms t b = mdl.termOf demModel t b
+volTerms t b = mdl.termOfIJ volModel t b
 termK = scene.labelled "terms" (scene.kernel termIns demTerms)
+termKV = scene.labelled "terms" (scene.kernel termIns volTerms)
 viewK = scene.labelled "view" (scene.kernel drawIns viewOfBody)
 
 -- ── The shapes, on the CPU ──────────────────────────────────────
@@ -259,7 +451,7 @@ _norm v = sc3 v (1.0 / m.sqrt (dot3 v v))
 -- faces' normals and offsets, mass (its volume: density 1), principal
 -- moments (that mass's), circumradius, volume rounded by the skin
 -- (Steiner: V + A r + M r^2 + 4/3 pi r^3), and the lattice's spacing
-shapeOf k s =
+shapeOf k s sk =
   sol = solidAt k
   vs = map (\v -> sc3 (_p v) s) sol.verts
   ns = map (\f -> _norm (cross3 (_at vs (default 0 (_l.at f 1)) - _at vs (default 0 (_l.at f 0))) (_at vs (default 0 (_l.at f 2)) - _at vs (default 0 (_l.at f 0))))) sol.faces
@@ -270,7 +462,64 @@ shapeOf k s =
   (name = sol.name; verts = vs; faces = sol.faces; edges = sol.edges; rings = sol.rings; normals = ns \
   ; offsets = map (\k -> dot3 (_at ns k) (_at vs (default 0 (_l.at (default [] (_l.at sol.faces k)) 0)))) (range 0 (len sol.faces)) \
   ; nv = len vs; nf = len sol.faces; ne = len sol.edges; mass = vol; moments = mo; circ = circ; bond = sol.bond \
-  ; rounded = vol + sol.area * s * s * skin + sol.meanc * s * skin * skin + 4.18879020 * skin * skin * skin; spacing = 2.0 * circ + 1.3)
+  ; rounded = vol + sol.area * s * s * sk + sol.meanc * s * sk * sk + 4.18879020 * sk * sk * sk; spacing = 2.0 * circ + 1.3 \
+  ; nodes = map (\f -> faceNodes (map (\i -> _at vs i) f)) sol.faces)
+
+-- the volume model's quadrature points on a face (its vertices P, in
+-- order; body frame): a quadrilateral, a 3 x 3 Gauss tensor on it, cut
+-- into k x k (k so its pieces' sides are at most h0V); else the fan of
+-- triangles from its centroid, each cut into k^2 alike, by Dunavant's
+-- 6-point rule (degree 4). Each a v4: where (xyz), its weight (w).
+faceNodes ps = if (len ps == 4) (_quadNodes ps) (_fanNodes ps)
+_ceilI x =
+  r = round x
+  if (float r < x - 0.000001) (r + 1) (m.max r 1)
+_g3 = [(x = 0.1127016654; w = 0.2777777778), (x = 0.5; w = 0.4444444444), (x = 0.8872983346; w = 0.2777777778)]
+_quadNodes ps =
+  p0 = _at ps 0
+  p1 = _at ps 1
+  p2 = _at ps 2
+  p3 = _at ps 3
+  k = _ceilI (m.max (m.max (_len3 (p1 - p0)) (_len3 (p2 - p1))) (m.max (_len3 (p3 - p2)) (_len3 (p0 - p3))) / h0V)
+  pieces = _l.flatMap (\i -> map (\j -> (i = i; j = j)) (range 0 k)) (range 0 k)
+  pts = _l.flatMap (\a -> map (\b -> (a = a; b = b)) _g3) _g3
+  _l.flatMap (\pc -> map (\pt -> _quadNode p0 p1 p2 p3 k pc pt) pts) pieces
+_quadNode p0 p1 p2 p3 k pc pt =
+  u = (float pc.i + pt.a.x) / float k
+  v = (float pc.j + pt.b.x) / float k
+  pos = sc3 p0 ((1.0 - u) * (1.0 - v)) + sc3 p1 (u * (1.0 - v)) + sc3 p2 (u * v) + sc3 p3 ((1.0 - u) * v)
+  du = sc3 (p1 - p0) (1.0 - v) + sc3 (p2 - p3) v
+  dv = sc3 (p3 - p0) (1.0 - u) + sc3 (p2 - p1) u
+  (x = pos.x; y = pos.y; z = pos.z; w = pt.a.w * pt.b.w * _len3 (cross3 du dv) / float (k * k))
+_len3 v = m.sqrt (dot3 v v)
+_dun6 = [(a = 0.445948490915965; b = 0.445948490915965; w = 0.223381589678011), (a = 0.108103018168070; b = 0.445948490915965; w = 0.223381589678011) \
+  , (a = 0.445948490915965; b = 0.108103018168070; w = 0.223381589678011), (a = 0.091576213509771; b = 0.091576213509771; w = 0.109951743655322) \
+  , (a = 0.816847572980459; b = 0.091576213509771; w = 0.109951743655322), (a = 0.091576213509771; b = 0.816847572980459; w = 0.109951743655322)]
+_fanNodes ps =
+  n = len ps
+  c = sc3 (fold (\a p -> a + p) zero3 ps) (1.0 / float n)
+  _l.flatMap (\i -> _triNodes c (_at ps i) (_at ps ((i + 1) % n))) (range 0 n)
+_triNodes a b c =
+  k = _ceilI (m.max (_len3 (c - b)) (m.max (_len3 (b - a)) (_len3 (c - a))) / h0V)
+  e1 = sc3 (b - a) (1.0 / float k)
+  e2 = sc3 (c - a) (1.0 / float k)
+  area = 0.5 * _len3 (cross3 e1 e2)
+  ups = _l.flatMap (\i -> map (\j -> (o = a + sc3 e1 (float i) + sc3 e2 (float j); e1 = e1; e2 = e2)) (range 0 (k - i))) (range 0 k)
+  downs = _l.flatMap (\i -> map (\j -> (o = a + sc3 e1 (float (i + 1)) + sc3 e2 (float (j + 1)); e1 = sc3 e1 (0.0 - 1.0); e2 = sc3 e2 (0.0 - 1.0))) (range 0 (k - i - 1))) (range 0 k)
+  _l.flatMap (\t -> map (\d -> _triNode t d area) _dun6) (concat ups downs)
+_triNode t d area =
+  p = t.o + sc3 t.e1 d.a + sc3 t.e2 d.b
+  (x = p.x; y = p.y; z = p.z; w = d.w * area)
+
+-- (psi_c's a b c: psi_c, psi_c', psi_c'' 0 at rc; att times LJ's r^-6)
+psiCoeffs rc att =
+  p0 = 4.0 * (att * m.pow rc (0.0 - 4.0) / 12.0 - m.pow rc (0.0 - 10.0) / 90.0)
+  p1 = 4.0 * (10.0 * m.pow rc (0.0 - 11.0) / 90.0 - att * 4.0 * m.pow rc (0.0 - 5.0) / 12.0)
+  p2 = 4.0 * (att * 20.0 * m.pow rc (0.0 - 6.0) / 12.0 - 110.0 * m.pow rc (0.0 - 12.0) / 90.0)
+  det = 16.0 * rc * rc * rc
+  b = (4.0 * rc * rc * rc * p2 - 12.0 * rc * rc * p1) / det
+  c = (2.0 * p1 - 2.0 * rc * p2) / det
+  (a = 0.0 - p0 - b * rc * rc - c * rc * rc * rc * rc; b = b; c = c)
 
 -- (a kind's attraction: scaled so that two of it touching face to face
 -- (their largest faces) bond as two cubes do: as the sum of LJ over each
@@ -388,13 +637,14 @@ _bgCss md = if (md.bg == 1 && not md.additive) "#edede8" "#0a0d14"
 -- frame, paused; the ensemble; readings)
 comp solid = (solid = solid; scale = 1.0; ratio = 1.0)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT; measRot = startT \
-  ; comps = [comp 1]; ncomp = 1; shs = [shapeOf 1 1.0]; count = startCount; att = False; mode = 0; radius = 1.0; additive = False; glow = 0.12 \
+  ; comps = [comp 1]; ncomp = 1; shs = [_cube]; count = startCount; att = True; model = 0; mode = 0; radius = 1.0; additive = False; glow = 0.12 \
   ; color = 0; bg = 0; rot = startRot; zoom = 1.9; drag = Nothing; box = 0.0; steps = steps; paused = False; gamma = gamma \
   ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; measU = 0.0; pairsIn = 0.0; missed = 0.0 \
   ; since = 0; every = 2; readSince = 1; missed0 = 0.0; fps = 0.0; fpsHist = []; panel = True \
   ; addressed = False; link = ""; copied = ""; times = []; timed = True)
 _comp md k = default (comp 1) (_l.at md.comps k)
-_shOf md k = default (shapeOf 1 1.0) (_l.at md.shs k)
+_shOf md k = default _cube (_l.at md.shs k)
+_cube = shapeOf 1 1.0 skinV
 _active md = range 0 md.ncomp
 _cum md =
   ws = map (\k -> (_comp md k).ratio) (_active md)
@@ -402,13 +652,14 @@ _cum md =
   map (\k -> round (float md.count * sum (_l.take k ws) / tot)) (range 0 (md.ncomp + 1))
 _startOf md k = if (k < md.ncomp) (default 0 (_l.at (_cum md) k)) md.count
 _nOf md k = _startOf md (k + 1) - _startOf md k
-withShapes md = md <- (shs = map (\k -> _shapeFor (_comp md k)) (_active md))
-_shapeFor c = shapeOf c.solid c.scale
+withShapes md = md <- (shs = map (\k -> _shapeFor md (_comp md k)) (_active md))
+_shapeFor md c = shapeOf c.solid c.scale (skinOf md.model)
 volTot md = sum (map (\k -> float (_nOf md k) * (_shOf md k).rounded) (_active md))
 boxFor md f = m.pow (volTot md / f) (1.0 / 3.0)
 _most md f = fold (\a sh -> m.max a (f sh)) 0.0 md.shs
 _nvMax md = fold (\a sh -> m.max a sh.nv) 0 md.shs
 _neMax md = fold (\a sh -> m.max a sh.ne) 0 md.shs
+_nfMax md = fold (\a sh -> m.max a sh.nf) 0 md.shs
 _leastVol md = fold (\a sh -> m.min a sh.rounded) 1.0e9 md.shs
 sideOf c = _sideFrom c 1
 _sideFrom c k = if (k * k * k >= c) k (_sideFrom c (k + 1))
@@ -419,12 +670,14 @@ _sideFrom c k = if (k * k * k >= c) k (_sideFrom c (k + 1))
 -- some
 sysOf md =
   rcut = if md.att 2.5 wcaCut
-  reach = rcut + 0.1
+  -- (the volume model's interaction ends exactly at rc beyond the
+  -- circumradii; DEM's at rcut beyond, give or take its points' reach)
+  reach = if (md.model == 0) rcV (rcut + 0.1)
   rlist = 2.0 * _most md (\sh -> sh.circ) + reach + listSkin
   bt = boxFor md md.phi
   sd = sideOf md.count
   kMax = mdl.clampI (round (4.18879020 * rlist * rlist * rlist * 0.7 / _leastVol md * 1.15) + 4) 16 160
-  mdl.plan (id = "s3"; count = md.count; dim = 3; kMax = kMax; nterm = _nvMax md + _neMax md; rlist = rlist \
+  mdl.plan (id = "s3"; count = md.count; dim = 3; kMax = kMax; nterm = if (md.model == 0) (_nfMax md * _nfMax md) (_nvMax md + _neMax md); rlist = rlist \
     ; start = m.max bt (float sd * _most md (\sh -> sh.spacing)); side = sd; reach = reach; boxT = bt; rcut = rcut)
 paramsOf md sys = (dt = dt; temp = md.temp; gamma = md.gamma; ens = md.ens; pset = md.pset; boxT = sys.boxT; count = sys.count; kMax = sys.kMax \
   ; nterm = sys.nterm; dim = 3; reach = sys.reach; width = 0.0; rlist = sys.rlist; skin = listSkin; nc = sys.nc; start = sys.start \
@@ -455,25 +708,36 @@ geoOf md sys =
   nfs = _sumTo md md.ncomp (\sh -> sh.nf)
   nes = _sumTo md md.ncomp (\sh -> sh.ne)
   fOff = vBase + nvs
-  eOff = fOff + 2 * nfs
+  eOff = fOff + 3 * nfs
   iOff = eOff + nes
+  nOff = iOff + _sumTo md md.ncomp (\sh -> sum (map (\f -> len f) sh.faces))
+  pc = psiCoeffs rcV (if md.att 1.0 0.0)
   polys = map (\k -> if (k < md.ncomp) (_v4 (float (_sumTo md k (\sh -> sh.nf))) (float (_shOf md k).nf) (float (_sumTo md k (\sh -> sh.ne))) (float (_shOf md k).ne)) zero4) (range 0 4)
-  head = concat polys [_v4 (if md.att 1.0 0.0) sys.rcut (float (_nvMax md)) (float (_neMax md)), _v4 (float fOff) (float eOff) (float iOff) 0.0, zero4, zero4]
+  head = concat polys [_v4 (if md.att 1.0 0.0) sys.rcut (float (_nvMax md)) (float (_neMax md)), _v4 (float fOff) (float eOff) (float iOff) (float nOff) \
+    , _v4 pc.a pc.b pc.c rho2V, _v4 rcV (if md.att 1.0 0.0) (float (_nfMax md)) 0.0]
   verts = _l.flatMap (\sh -> map (\v -> _v4 v.x v.y v.z 0.0) sh.verts) md.shs
-  faces = _l.flatMap (\k -> _l.flatMap (\f -> [f.n, _v4 (float f.s) (float f.c) 0.0 0.0]) (_facesOf md k)) ks
+  faces = _l.flatMap (\k -> _l.flatMap (\f -> [f.n, _v4 (float f.s) (float f.c) (float f.q0) (float f.nq), f.cr]) (_facesOf md k)) ks
   edges = _l.flatMap (\k -> map (\e -> _v4 (float (default 0 (_l.at e 0) + _sumTo md k (\sh -> sh.nv))) (float (default 0 (_l.at e 1) + _sumTo md k (\sh -> sh.nv))) 0.0 0.0) (_shOf md k).edges) ks
   fidx = _l.flatMap (\k -> map (\i -> _v4 (float (i + _sumTo md k (\sh -> sh.nv))) 0.0 0.0 0.0) (_l.flatMap (\f -> f) (_shOf md k).faces)) ks
-  concat head (concat verts (concat faces (concat edges fidx)))
+  nodes = _l.flatMap (\sh -> _l.flatMap (\ns -> ns) sh.nodes) md.shs
+  concat head (concat verts (concat faces (concat edges (concat fidx nodes))))
 _v4 x y z w = (x = x; y = y; z = z; w = w)
 _facesOf md k =
   sh = _shOf md k
   s0 = _sumTo md k (\x -> sum (map (\f -> len f) x.faces))
   starts = _prefix (map (\f -> len f) sh.faces)
+  q0 = _sumTo md k (\x -> sum (map (\ns -> len ns) x.nodes))
+  qs = _prefix (map (\ns -> len ns) sh.nodes)
   map (\j -> (n = (x = (_at sh.normals j).x; y = (_at sh.normals j).y; z = (_at sh.normals j).z; w = default 0.0 (_l.at sh.offsets j)) \
-    ; s = s0 + default 0 (_l.at starts j); c = len (default [] (_l.at sh.faces j)))) (range 0 sh.nf)
+    ; s = s0 + default 0 (_l.at starts j); c = len (default [] (_l.at sh.faces j)) \
+    ; q0 = q0 + default 0 (_l.at qs j); nq = len (default [] (_l.at sh.nodes j)); cr = _centreRad (map (\i -> _at sh.verts i) (default [] (_l.at sh.faces j))))) (range 0 sh.nf)
+-- (a face's centroid (xyz) and the farthest of its vertices from it (w))
+_centreRad ps =
+  c = sc3 (fold (\a p -> a + p) zero3 ps) (1.0 / float (len ps))
+  _v4 c.x c.y c.z (fold (\a p -> m.max a (_len3 (p - c))) 0.0 ps)
 _meshes w md k =
   sh = _shOf md k
-  _ = scene.mesh w "s3" (meshName k 0) (roundedMesh sh skin)
+  _ = scene.mesh w "s3" (meshName k 0) (roundedMesh sh (skinOf md.model))
   _ = scene.mesh w "s3" (meshName k 1) (scene.sphere md.radius 20 14)
   Nothing
 given md =
@@ -486,7 +750,7 @@ restart md =
   sys = sysOf md
   Cons (shaped md) (mdl.setup sys (paramsOf md sys) (kindsOf md))
 _ins r = r <- (geo = "geo")
-stepped md = mdl.scheduled (sysOf md) termK _ins md.every md.since (_pairs md)
+stepped md = mdl.scheduled (sysOf md) (if (md.model == 0) termKV termK) _ins md.every md.since (_pairs md)
 _pairs md = if md.paused 0 (md.steps / 2)
 viewed md w =
   _ = scene.buffer w "s3" "cam" (shader.vec 4) [md.rot]
@@ -549,6 +813,7 @@ _evented md d = d.name ->
   "solid" = _reshaped (_setComp md (\c -> c <- (solid = _int d.value c.solid)))
   "count" = _reshaped (md <- (count = default md.count (_l.at counts (_int d.value 2))))
   "att" = loom.pure (_attracted md (d.value == "true"))
+  "model" = _reshaped (md <- (model = _int d.value md.model))
   "mode" = loom.pure (md <- (mode = _int d.value md.mode))
   "radius" = _reballed (md <- (radius = _clampR (_float d.value md.radius)))
   "additive" = loom.pure (md <- (additive = d.value == "true"))
@@ -597,11 +862,14 @@ _measuredBy md st = if (st.box <= 0.0) md (_following (md <- (meas = st.temp; me
 _following md = if (md.ens == 0) (md <- (pset = _clampP md.measP)) (md <- (phi = _clampPhi (_fixed3n md.measPhi)))
 _fixed3n f = float (round (f * 1000.0)) / 1000.0
 -- (feature pairs a body pair, from one side, for bodies of nv vertices,
--- nf faces, ne edges: each vertex against each face, both ways, and each
--- edge pair; for a pair at random, the mean shape's)
+-- nf faces, ne edges: DEM, each vertex against each face, both ways, and
+-- each edge pair; the volume model, each quadrature point of one against
+-- each face of the other (at most: those beyond rc are skipped); for a
+-- pair at random, the mean shape's)
 _evals md =
   mean f = sum (map (\k -> float (_nOf md k) * f (_shOf md k)) (_active md)) / float md.count
-  2.0 * mean (\sh -> float sh.nv) * mean (\sh -> float sh.nf) + mean (\sh -> float sh.ne) * mean (\sh -> float sh.ne)
+  if (md.model == 0) (mean (\sh -> float (sum (map (\ns -> len ns) sh.nodes))) * mean (\sh -> float sh.nf)) \
+    (2.0 * mean (\sh -> float sh.nv) * mean (\sh -> float sh.nf) + mean (\sh -> float sh.ne) * mean (\sh -> float sh.ne))
 
 -- ── The address ─────────────────────────────────────────────────
 
@@ -609,9 +877,10 @@ _evals md =
 -- spheres), radius, additive, glow, color, bg, ens and phi or P, T, steps,
 -- gamma)
 _modeKeys = ["rounded", "spheres"]
+_modelKeys = ["volume", "dem"]
 _bgKeys = ["dark", "light"]
 queryOf md = _l.flatMap (\p -> p) [_q "shape" (keyOf (_shOf md 0).name) "cube", _q "n" (toString md.count) (toString startCount) \
-  , _q "att" (if md.att "1" "0") "0", _q "view" (default "" (_l.at _modeKeys md.mode)) "rounded" \
+, _q "model" (default "" (_l.at _modelKeys md.model)) "volume", _q "att" (if md.att "1" "0") "1", _q "view" (default "" (_l.at _modeKeys md.mode)) "rounded" \
   , if (md.mode == 1) (_q "radius" (_fixed md.radius) (_fixed 1.0)) [], _q "additive" (if md.additive "1" "0") "0" \
   , if md.additive (_q "glow" (_fixed3 md.glow) (_fixed3 0.12)) [], _q "color" (default "" (_l.at _colorKeys md.color)) "plain" \
   , _q "bg" (default "" (_l.at _bgKeys md.bg)) "dark" \
@@ -620,7 +889,7 @@ queryOf md = _l.flatMap (\p -> p) [_q "shape" (keyOf (_shOf md 0).name) "cube", 
 _q k v d = if (v == d) [] [(key = k; value = v)]
 _fromAddress md q = if (len q == 0) (loom.pure md) (_reshaped (_addressed md q))
 _addressed md q = (_setComp md (\c -> c <- (solid = _named (map (\s -> keyOf s.name) solids) (_qs q "shape") c.solid))) <- ( \
-  count = _qi q "n" md.count 8 8000; att = _flag (_qs q "att") md.att; mode = _named _modeKeys (_qs q "view") md.mode \
+  count = _qi q "n" md.count 8 8000; att = _flag (_qs q "att") md.att; model = _named _modelKeys (_qs q "model") md.model; mode = _named _modeKeys (_qs q "view") md.mode \
   ; radius = _clampR (_float (_qs q "radius") md.radius); additive = _flag (_qs q "additive") md.additive; glow = _clampG (_float (_qs q "glow") md.glow) \
   ; color = _named _colorKeys (_qs q "color") md.color; bg = _named _bgKeys (_qs q "bg") md.bg \
   ; ens = _named ["nvt", "npt"] (_qs q "ens") md.ens; phi = _clampPhi (_float (_qs q "phi") md.phi); pset = _clampP (_float (_qs q "P") md.pset) \
@@ -680,14 +949,15 @@ _panel md =
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
   + "<div class=\"row\" style=\"margin-bottom:6px\"><button id=\"link\" data-on-click=\"link\" title=\"the address bar always holds these settings\">copy link</button>" \
   + "<span class=\"note\">" + md.copied + "</span></div>" \
-  + "<div class=\"sub\">" + toString md.count + " " + sh.name + "s, DEM: LJ between each vertex and face, and each pair of edges; drag to turn the view</div>" \
+  + "<div class=\"sub\">" + toString md.count + " " + sh.name + "s, " + (if (md.model == 0) "of Lennard-Jones stuff: LJ integrated over both volumes" "DEM: LJ between each vertex and face, and each pair of edges") + "; drag to turn the view</div>" \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
   + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
   + "<h2>Shape</h2>" + _seg "solid" (_comp md 0).solid (map (\s -> s.name) solids) \
   + "<div class=\"note\" style=\"margin-top:4px\">" + toString sh.nv + " vertices, " + toString sh.nf + " faces, " + toString sh.ne + " edges; moments " \
   + join ", " (map (\x -> _fixed x) sh.moments) + " (mass " + _fixed sh.mass + ")</div>" \
-  + "<h2>Interaction</h2><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
-  + "> attraction (LJ; off: WCA, repulsive only)</label>" \
+  + "<h2>Interaction</h2>" + _seg "model" md.model models \
+  + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
+  + "> attraction" + (if (md.model == 0) " (off: r^-12 alone)" " (LJ; off: WCA, repulsive only)") + "</label></div>" \
   + "<h2>View</h2>" + _seg "mode" md.mode ["rounded", "spheres"] \
   + (if (md.mode == 1) ("<div class=\"row\" style=\"margin-top:6px\"><span>radius</span><span class=\"num\">" + _fixed md.radius + "</span></div>" \
       + "<input type=\"range\" id=\"radius\" data-on-change=\"radius\" min=\"0.2\" max=\"3\" step=\"0.05\" value=\"" + toString md.radius + "\">") "") \
@@ -721,7 +991,7 @@ _panel md =
   + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span>" \
   + "<span>pairs in reach</span><span class=\"num\">" + toString (round md.pairsIn) + "</span>" \
   + "<span>pairs / s</span><span class=\"num\">" + _big (md.pairsIn * md.fps * float (2 * _pairs md)) + "</span>" \
-  + "<span>feature pairs / s</span><span class=\"num\">" + _big (2.0 * md.pairsIn * _evals md * md.fps * float (2 * _pairs md)) + "</span>" \
+  + "<span>" + (if (md.model == 0) "point-face pairs / s (at most)" "feature pairs / s") + "</span><span class=\"num\">" + _big (2.0 * md.pairsIn * _evals md * md.fps * float (2 * _pairs md)) + "</span>" \
   + "<span>lists every</span><span class=\"num\">" + toString md.every + " steps</span>" \
   + (if (md.missed > 0.0) ("<span>missed</span><span class=\"num\">" + toString (round md.missed) + "</span>") "") + "</div>" \
   + _timesShown md \

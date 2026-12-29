@@ -144,6 +144,24 @@ termOf model t b =
   bound = (b.kinds me.kind).geo.x + (b.kinds o.kind).geo.x + pr.reach
   near = j >= 0 && r2 < bound * bound
   if near (_switched pr d r2 bound (model b pr me o d c)) (f = zero4; t = zero4)
+-- | As termOf, the model also given the bodies' indices: model b pr i j
+-- me o d c (for a model whose pair is computed one way, by the body of
+-- the lower index, say: the indices are fixed, as the bodies are never
+-- reordered)
+termOfIJ model t b =
+  pr = b.params 0
+  st = b.state 0
+  q = t / pr.nterm
+  c = t % pr.nterm
+  i = q / pr.kMax
+  j = b.nbr q
+  me = b.bodies i
+  o = b.bodies (if (j < 0) i j)
+  d = nearest st.box (xyz o.pos - xyz me.pos)
+  r2 = dot3 d d
+  bound = (b.kinds me.kind).geo.x + (b.kinds o.kind).geo.x + pr.reach
+  near = j >= 0 && r2 < bound * bound
+  if near (_switched pr d r2 bound (model b pr i j me o d c)) (f = zero4; t = zero4)
 _switched pr d r2 bound e =
   r = m.sqrt r2
   wd = pr.width
