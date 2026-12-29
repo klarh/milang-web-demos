@@ -61,8 +61,12 @@ tau = 6.2831853
 -- a star's extension and a rectangle's aspect ratio. Each core polygon has
 -- area 4 (as a 2 x 2 square), so they compare.
 kinds = ["polygon", "star", "rectangle"]
--- (a shape's settings)
-shapeSpec kind points ext aspect = (kind = kind; points = points; ext = ext; aspect = aspect)
+-- (a component: its shape's settings (kind, points, ext, aspect), its
+-- size (scale: lengths times it), and its share of the bodies (ratio, a
+-- weight); up to four, each its own kind of body)
+comp kind points ext aspect = (kind = kind; points = points; ext = ext; aspect = aspect; scale = 1.0; ratio = 1.0)
+startComps = [comp 0 4 1.0 3.0, comp 0 3 1.0 3.0, comp 1 5 1.0 3.0, comp 2 4 1.0 2.0]
+compNames = ["A", "B", "C", "D"]
 -- a regular polygon of k sides: R^2 k sin (tau / k) / 2 = 4
 regular k =
   rad = m.sqrt (8.0 / (float k * m.sin (tau / float k)))
@@ -87,10 +91,13 @@ pt x y = (x = x; y = y)
 -- the shape a spec makes: its vertices (CCW), its name, its symmetry (the
 -- turn that brings it back: tau / fold), and a point the whole outline is
 -- seen from (to draw it as a fan: the centre, for all of these); shapeOf
--- puts its centroid at 0 0 and adds its size, inertia and areas
-shapeFor sp = shapeOf (if (sp.kind == 0) (name = toString sp.points + "-gons"; mesh = "body"; verts = regular sp.points; fold = sp.points; hub = pt 0.0 0.0) \
+-- puts its centroid at 0 0 and adds its size, inertia (a unit of mass),
+-- areas (rounded by each model's skin), and mass: its core's area (the
+-- density 1, for every component alike)
+shapeFor sp = _scaledBy sp.scale (if (sp.kind == 0) (name = toString sp.points + "-gons"; mesh = "body"; verts = regular sp.points; fold = sp.points; hub = pt 0.0 0.0) \
   (if (sp.kind == 1) (name = toString sp.points + "-point stars"; mesh = "body"; verts = star sp.points (starRatio sp.ext); fold = sp.points; hub = pt 0.0 0.0) \
    (name = "rectangles"; mesh = "body"; verts = rect sp.aspect; fold = if (sp.aspect == 1.0) 4 2; hub = pt 0.0 0.0)))
+_scaledBy k s0 = shapeOf (s0 <- (verts = map (\v -> pt (k * v.x) (k * v.y)) s0.verts))
 
 _at vs k = default (pt 0.0 0.0) (_l.at vs (k % len vs))
 _cross a b = a.x * b.y - a.y * b.x
@@ -115,7 +122,7 @@ shapeOf s0 =
   -- overlap at each reflex one, r^2 tan of half its turn)
   swept r = area2 / 2.0 + perim * r + sum (map (\t -> if (t > 0.0) (0.5 * r * r * t) (0.0 - r * r * m.tan (0.0 - 0.5 * t))) turns)
   (name = s0.name; mesh = s0.mesh; fold = s0.fold; verts = vs; hub = pt (s0.hub.x - cx) (s0.hub.y - cy) \
-  ; nv = nv; inertia = inertia; circ = circ; areas = map swept skins \
+  ; nv = nv; inertia = inertia; circ = circ; areas = map swept skins; mass = area2 / 2.0 \
   ; spacing = 2.0 * circ + 1.3)
 
 models = ["area", "DEM"]
@@ -139,7 +146,7 @@ shp = shader.struct "Shp" [shader.field "att" shader.f32, shader.field "rho2" sh
 drawn = shader.struct "Drawn" [shader.field "pos" (shader.vec 4), shader.field "vel" (shader.vec 4), shader.field "psi" (shader.vec 4)]
 termIns = concat mdl.termIns [shader.field "verts" (shader.vec 2), shader.field "sp" shp]
 drawIns = [shader.field "params" mdl.params, shader.field "state" mdl.state, shader.field "bodies" mdl.body, shader.field "kinds" mdl.kind \
-  , shader.field "nbr" shader.i32, shader.field "sp" shp]
+  , shader.field "nbr" shader.i32, shader.field "sp" shp, shader.field "base" mdl.size]
 
 -- ── Geometry, on the GPU ────────────────────────────────────────
 
@@ -371,12 +378,14 @@ _asTerm e = (f = (x = e.x; y = e.y; z = 0.0); t = (x = 0.0; y = 0.0; z = e.z); u
 
 -- ── Each frame, for drawing ─────────────────────────────────────
 
--- body i as drawn: where, in a box of side 1; turned; its velocity and
--- spin (L_z / I_z, L_z = 1/2 (q* p)_z over |q|^2); its kind; its bond order
-viewOfBody i b =
+-- body i (from base: a component's first) as drawn: where, in a box of
+-- side 1; turned; its velocity and spin (L_z / I_z, L_z = 1/2 (q* p)_z
+-- over |q|^2); its kind; its bond order
+viewOfBody i0 b =
   pr = b.params 0
   st = b.state 0
   sp = b.sp 0
+  i = (b.base 0).n + i0
   me = b.bodies i
   kd = b.kinds me.kind
   q = me.q
@@ -384,8 +393,13 @@ viewOfBody i b =
   si = 2.0 * q.w * q.z
   lz = 0.5 * (q.w * me.p.z - me.p.w * q.z) / (q.w * q.w + q.z * q.z)
   om = if (kd.inertia.z > 0.0) (lz / kd.inertia.z) 0.0
+  -- (speed and spin as their energies would have them, alike for every
+  -- component: v sqrt m, and omega sqrt (3 I / 2), a square of area 4's
+  -- spin at mass 1)
+  rm = m.sqrt kd.inertia.w
+  ri = m.sqrt (1.5 * kd.inertia.z)
   ps = bondOrder b pr st sp me i
-  (pos = (x = me.pos.x / st.box; y = me.pos.y / st.box; z = co; w = si); vel = (x = me.vel.x; y = me.vel.y; z = om; w = float me.kind) \
+  (pos = (x = me.pos.x / st.box; y = me.pos.y / st.box; z = co; w = si); vel = (x = me.vel.x * rm; y = me.vel.y * rm; z = om * ri; w = float me.kind) \
   ; psi = (x = ps.x; y = ps.y; z = 1.0 / st.box; w = 0.0))
 
 -- body i's bond order: psi_n = the mean of e^(i n theta) over its n
@@ -458,7 +472,7 @@ _onArc v a0 sw r j = pt (v.x + r * m.cos (a0 + sw * float j / float arcs)) (v.y 
 _reflex v n0 n1 r =
   k = r / (1.0 + _dot n0 n1)
   map (\j -> pt (v.x + k * (n0.x + n1.x)) (v.y + k * (n0.y + n1.y))) (range 0 (arcs + 1))
-meshName sh model = "body" + toString model
+meshName k model = "body" + toString k + "_" + toString model
 
 -- each body where it is, turned, its colour (tint) by a colouring: what
 -- the body is (its element), its shape's fold (symmetry)
@@ -486,8 +500,9 @@ outlineW = 0.45
 
 -- the colourings: by turn modulo the shape's symmetry (a hue: bodies lined
 -- up alike share it), by speed (dark blue, slow, to warm yellow, fast), by
--- spin (blue clockwise, orange anticlockwise), or one colour
-colorings = ["orientation", "speed", "spin", "plain", "|&psi;<sub>n</sub>|", "arg &psi;<sub>n</sub>"]
+-- spin (blue clockwise, orange anticlockwise), or one colour; by
+-- component, one colour each
+colorings = ["orientation", "speed", "spin", "plain", "|&psi;<sub>n</sub>|", "arg &psi;<sub>n</sub>", "component"]
 _byTurn bd fold =
   h = m.atan2 bd.pos.w bd.pos.z * fold
   (x = 0.55 + 0.45 * m.cos h; y = 0.55 + 0.45 * m.cos (h - 2.0943951); z = 0.55 + 0.45 * m.cos (h + 2.0943951))
@@ -509,6 +524,9 @@ _byOrder bd fold =
 _byPhase bd fold =
   h = m.atan2 bd.psi.y bd.psi.x
   (x = 0.55 + 0.45 * m.cos h; y = 0.55 + 0.45 * m.cos (h - 2.0943951); z = 0.55 + 0.45 * m.cos (h + 2.0943951))
+_byKind bd fold =
+  k = bd.vel.w
+  if (k < 0.5) (x = 0.88; y = 0.64; z = 0.26) (if (k < 1.5) (x = 0.22; y = 0.62; z = 0.72) (if (k < 2.5) (x = 0.84; y = 0.36; z = 0.46) (x = 0.52; y = 0.46; z = 0.82)))
 -- (named, so their shaders are compiled with the program)
 placedTurn v = placedWith _byTurn v
 placedSpeed v = placedWith _bySpeed v
@@ -516,13 +534,19 @@ placedSpin v = placedWith _bySpin v
 placedPlain v = placedWith _plain v
 placedOrder v = placedWith _byOrder v
 placedPhase v = placedWith _byPhase v
+placedKind v = placedWith _byKind v
 _bodiesBy f p = scene.item "" |> scene.unlit |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded p
 -- (by colouring, then outlined or not)
 bodyItems = [_bodiesBy placedTurn outlined, _bodiesBy placedTurn painted, _bodiesBy placedSpeed outlined, _bodiesBy placedSpeed painted \
   , _bodiesBy placedSpin outlined, _bodiesBy placedSpin painted, _bodiesBy placedPlain outlined, _bodiesBy placedPlain painted \
-  , _bodiesBy placedOrder outlined, _bodiesBy placedOrder painted, _bodiesBy placedPhase outlined, _bodiesBy placedPhase painted]
-viewOf sh md = scene.frame ((scene.camera [0.5, 0.5, 0.52 / 0.57735] [0.5, 0.5, 0.0]) <- (near = 0.01)) \
-  [default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1))) <- (mesh = meshName sh md.model)] <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg))
+  , _bodiesBy placedOrder outlined, _bodiesBy placedOrder painted, _bodiesBy placedPhase outlined, _bodiesBy placedPhase painted \
+  , _bodiesBy placedKind outlined, _bodiesBy placedKind painted]
+-- (each component's bodies: its mesh, its view buffer)
+viewOf md = scene.frame ((scene.camera [0.5, 0.5, 0.52 / 0.57735] [0.5, 0.5, 0.0]) <- (near = 0.01)) \
+  (map (\k -> _itemOf md k) (filter (\k -> _nOf md k > 0) (_active md))) <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg))
+_itemOf md k =
+  it = default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.outline 0 1)))
+  it <- (mesh = meshName k md.model; inst = it.inst <- (name = "view" + toString k))
 -- (the backgrounds: dark, or light to see the outlines against)
 backgrounds = [[0.04, 0.05, 0.08], [0.93, 0.93, 0.91]]
 backgroundNames = ["dark", "light"]
@@ -531,47 +555,73 @@ _bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 -- ── The page ────────────────────────────────────────────────────
 
 -- (the model: the backend; frames drawn, steps taken; held keys; the
--- temperature asked for and measured; the shape (its settings, and the
--- shape they make), model, attraction,
+-- temperature asked for and measured; the components (their settings,
+-- how many are used, the one the panel edits, and their shapes), model,
+-- attraction,
 -- colouring, steps a frame; paused; frames a second (smoothed); the panel
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
-  ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 1; order = 6; jump = 1.0; count = startCount; fpsHist = []; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
+  ; comps = startComps; ncomp = 1; sel = 0; shs = [shapeFor (comp 0 4 1.0 3.0)]; bg = 1; order = 6; jump = 1.0; count = startCount; fpsHist = []; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
   ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; addressed = False; link = ""; copied = ""; times = []; timedFrames = 0; timed = True \
-  ; since = 0; every = 4; readSince = 1; missed0 = 0.0; missed = 0.0; measRot = startT; pairsIn = 0.0; measU = 0.0; gamma = gamma)
--- (the area of one body, rounded by the model's skin; the box for a
--- packing fraction)
-areaOf md = default 1.0 (_l.at md.sh.areas md.model)
--- (the model, its shape made anew from its settings)
-withShape md = md <- (sh = shapeFor (shapeSpec md.shape md.points md.ext md.aspect))
-boxFor md f = m.sqrt (float md.count * areaOf md / f)
+  ; since = 0; every = 4; readSince = 1; missed0 = 0.0; missed = 0.0; measRot = startT; pairsIn = 0.0; measU = 0.0; gamma = gamma; byComp = [])
+-- (component k's settings and shape; the components used)
+_comp md k = default (comp 0 4 1.0 3.0) (_l.at md.comps k)
+_shOf md k = default (shapeFor (comp 0 4 1.0 3.0)) (_l.at md.shs k)
+_active md = range 0 md.ncomp
+-- (where each component's bodies start, by their ratios, and how many:
+-- the last ends at count)
+_cum md =
+  ws = map (\k -> (_comp md k).ratio) (_active md)
+  tot = sum ws
+  map (\k -> round (float md.count * sum (_l.take k ws) / tot)) (range 0 (md.ncomp + 1))
+_startOf md k = if (k < md.ncomp) (default 0 (_l.at (_cum md) k)) md.count
+_nOf md k = _startOf md (k + 1) - _startOf md k
+-- (a body's area, rounded by the model's skin; all of theirs; the mean;
+-- the box for a packing fraction)
+_rounded sh model = default 1.0 (_l.at sh.areas model)
+areaTot md = sum (map (\k -> float (_nOf md k) * _rounded (_shOf md k) md.model) (_active md))
+areaOf md = areaTot md / float md.count
+-- (the model, its shapes made anew from their settings)
+withShape md = md <- (shs = map (\k -> shapeFor (_comp md k)) (_active md))
+boxFor md f = m.sqrt (areaTot md / f)
+-- (the components' largest circumradius, spacing and vertices; smallest
+-- rounded area)
+_most md f = fold (\a sh -> m.max a (f sh)) 0.0 md.shs
+_nvMax md = fold (\a sh -> m.max a sh.nv) 0 md.shs
+_leastArea md = fold (\a sh -> m.min a (_rounded sh md.model)) 1.0e9 md.shs
 
 -- (the neighbour lists' skin)
 listSkin = 0.4
 -- the system's settings, for mdlib (with the sizes it plans: md.plan):
 -- the model's reach beyond the circumradii (area: to its switch's end;
 -- DEM: LJ's cut), its switch's width, the neighbours' radius; kMax, as
--- many bodies as fit within that at a packing fraction of 0.92, and some
+-- many of the smallest bodies as fit within that at a packing fraction of
+-- 0.92, and some
 sysOf md =
-  sh = md.sh
   area = md.model == 0
   rcut = if md.att 2.5 wcaCut
   reach = if area 2.2 (rcut + 0.1)
-  rlist = 2.0 * sh.circ + reach + listSkin
+  rlist = 2.0 * _most md (\sh -> sh.circ) + reach + listSkin
   bt = boxFor md md.phi
   sd = sideOf md.count
-  kMax = mdl.clampI (round (m.pi * rlist * rlist * 0.92 / areaOf md * 1.15) + 4) 16 128
-  mdl.plan (id = "sh"; count = md.count; dim = 2; kMax = kMax; nterm = if area (2 * sh.nv) sh.nv; rlist = rlist \
-    ; start = m.max bt (float sd * sh.spacing); side = sd; reach = reach; width = if area 1.0 0.0; boxT = bt; rcut = rcut)
+  kMax = mdl.clampI (round (m.pi * rlist * rlist * 0.92 / _leastArea md * 1.15) + 4) 16 128
+  nv = _nvMax md
+  mdl.plan (id = "sh"; count = md.count; dim = 2; kMax = kMax; nterm = if area (2 * nv) nv; rlist = rlist \
+    ; start = m.max bt (float sd * _most md (\sh -> sh.spacing)); side = sd; reach = reach; width = if area 1.0 0.0; boxT = bt; rcut = rcut)
 paramsOf md sys = (dt = dt; temp = md.temp; gamma = md.gamma; ens = md.ens; pset = md.pset; boxT = sys.boxT; count = sys.count; kMax = sys.kMax \
   ; nterm = sys.nterm; dim = 2; reach = sys.reach; width = sys.width; rlist = sys.rlist; skin = listSkin; nc = sys.nc; start = sys.start \
-  ; side = sys.side; stride = _coprime sys.count (round (0.618 * float sys.count)); c1 = sys.count; c2 = sys.count; c3 = sys.count \
+  ; side = sys.side; stride = _coprime sys.count (round (0.618 * float sys.count)); c1 = _startOf md 1; c2 = _startOf md 2; c3 = _startOf md 3 \
   ; seed = 0.123; jump = md.jump)
 _coprime n k = if (_gcd n k == 1) k (_coprime n (k + 1))
 _gcd a b = if (b == 0) a (_gcd b (a % b))
--- (the kinds: one, mass 1, its shape's moment (a unit of mass) about z)
-kindsOf md = [(inertia = (x = 0.0; y = 0.0; z = md.sh.inertia; w = 1.0); geo = (x = md.sh.circ; y = areaOf md; z = 0.0; w = 0.0); v0 = 0; nv = md.sh.nv)]
-shpOf md sys = (att = if md.att 1.0 0.0; rho2 = rho2; rcut = sys.rcut; order = md.order; nvMax = md.sh.nv)
+-- (the kinds, a component each: its mass, the core's area; its moment
+-- about z, of the same density; its vertices, after the others')
+kindsOf md = map (\k -> _kindOf md k) (_active md)
+_kindOf md k =
+  sh = _shOf md k
+  (inertia = (x = 0.0; y = 0.0; z = sh.mass * sh.inertia; w = sh.mass); geo = (x = sh.circ; y = _rounded sh md.model; z = 0.0; w = 0.0) \
+  ; v0 = sum (map (\j -> (_shOf md j).nv) (range 0 k)); nv = sh.nv)
+shpOf md sys = (att = if md.att 1.0 0.0; rho2 = rho2; rcut = sys.rcut; order = md.order; nvMax = _nvMax md)
 
 -- (effects: the parameters sent, the shape's vertices and meshes, the
 -- system set up, a frame's steps and view, a buffer read)
@@ -581,9 +631,14 @@ given md =
 _shpGiven md sys w =
   _ = scene.buffer w "sh" "sp" shp [shpOf md sys]
   Nothing
+_meshes w md k =
+  sh = _shOf md k
+  _ = map (\mo -> scene.mesh w "sh" (meshName k mo) (roundedMesh sh (default 0.5 (_l.at skins mo)))) [0, 1]
+  Nothing
 shaped md w =
-  _ = scene.buffer w "sh" "verts" (shader.vec 2) md.sh.verts
-  _ = map (\k -> scene.mesh w "sh" (meshName md.sh k) (roundedMesh md.sh (default 0.5 (_l.at skins k)))) [0, 1]
+  _ = scene.buffer w "sh" "verts" (shader.vec 2) (_l.flatMap (\sh -> sh.verts) md.shs)
+  _ = map (\k -> _meshes w md k) (_active md)
+  _ = map (\k -> scene.buffer w "sh" ("vbase" + toString k) mdl.size [(n = _startOf md k; pad = 0)]) (_active md)
   Nothing
 restart md =
   sys = sysOf md
@@ -598,10 +653,15 @@ stepped md =
   mdl.scheduled sys tk _ins md.every md.since (_pairs md)
 _pairs md = if md.paused 0 (md.steps / 2)
 viewed md w =
-  _ = scene.run w "sh" viewK (from = (params = "md.params"; state = "md.s"; bodies = "md.a"; kinds = "md.kinds"; nbr = "md.nbr"; sp = "sp"); out = "view"; n = md.count)
+  _ = map (\k -> _viewedKind w md k) (filter (\k -> _nOf md k > 0) (_active md))
   Nothing
+_viewedKind w md k = scene.run w "sh" viewK (from = (params = "md.params"; state = "md.s"; bodies = "md.a"; kinds = "md.kinds"; nbr = "md.nbr"; sp = "sp" \
+  ; base = "vbase" + toString k); out = "view" + toString k; n = _nOf md k)
 skipped w =
   _ = scene.skip w "sh"
+  Nothing
+readBodies w =
+  _ = scene.read w "sh" "md.a"
   Nothing
 readState w =
   _ = scene.read w "sh" "md.s"
@@ -621,13 +681,13 @@ _update md msg = msg.kind ->
     (if (msg.data.backend == "webgpu") (restart md) [])
   "key" = _keyed (md <- (held = keys.update md.held msg)) msg
   "frame" = _framed md msg.data.dt
-  "scene.data" = loom.pure (_measured md msg.data.data)
+  "scene.data" = loom.pure (_measured md msg.data)
   "event" = _evented md msg.data
   "address" = _fromAddress (md <- (addressed = True)) msg.data.query
   "scene.times" = loom.pure (md <- (times = msg.data.times; timedFrames = msg.data.frames; timed = msg.data.timed))
   "address.copied" = loom.pure (md <- (copied = if msg.data.ok "link copied" "not copied: the address bar has the link"))
   _ = loom.pure md
-_keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shape + 1) % len kinds))) \
+_keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (_setComp md (\c -> c <- (kind = (c.kind + 1) % len kinds)))) \
   (if (keys.pressed msg "KeyR") (_reshaped md) \
   (if (keys.pressed msg "KeyM") (remodel md ((md.model + 1) % len models)) \
   (loom.pure ( \
@@ -638,11 +698,15 @@ _keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shap
     (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md)))))))))
 -- (the panel's controls: name, and the element's value)
 _evented md d = d.name ->
-  "shape" = _reshaped (md <- (shape = _int d.value md.shape))
+  "shape" = _reshaped (_setComp md (\c -> c <- (kind = _int d.value c.kind)))
   "count" = _reshaped (md <- (count = default md.count (_l.at counts (_int d.value 2))))
-  "points" = _reshaped (md <- (points = _int d.value md.points))
-  "ext" = _reshaped (md <- (ext = m.max (m.min (_float d.value md.ext) 5.0) (0.0 - 0.9)))
-  "aspect" = _reshaped (md <- (aspect = m.max (m.min (_float d.value md.aspect) 8.0) 1.0))
+  "points" = _reshaped (_setComp md (\c -> c <- (points = _int d.value c.points)))
+  "ext" = _reshaped (_setComp md (\c -> c <- (ext = m.max (m.min (_float d.value c.ext) 5.0) (0.0 - 0.9))))
+  "aspect" = _reshaped (_setComp md (\c -> c <- (aspect = m.max (m.min (_float d.value c.aspect) 8.0) 1.0)))
+  "scale" = _reshaped (_setComp md (\c -> c <- (scale = _clampScale (_float d.value c.scale))))
+  "ratio" = _reshaped (_setComp md (\c -> c <- (ratio = _clampRatio (m.pow 10.0 (_float d.value 0.0)))))
+  "ncomp" = _reshaped (md <- (ncomp = _clampI (_int d.value 0 + 1) 1 4; sel = m.min md.sel (_clampI (_int d.value 0 + 1) 1 4 - 1)))
+  "sel" = loom.pure (md <- (sel = _clampI (_int d.value md.sel) 0 (md.ncomp - 1)))
   "bg" = loom.pure (md <- (bg = _int d.value md.bg))
   "order" = loom.pure (md <- (order = _int d.value md.order))
   "model" = remodel md (_int d.value md.model)
@@ -663,6 +727,10 @@ _evented md d = d.name ->
 -- takes over where the other left off)
 _ensemble md e = md <- (ens = e)
 _clampPhi f = m.max (m.min f 0.95) 0.02
+_clampScale x = m.max (m.min x 3.0) 0.3
+_clampRatio x = m.max (m.min x 100.0) 0.01
+-- (the component the panel edits, changed by f)
+_setComp md f = md <- (comps = map (\k -> if (k == md.sel) (f (_comp md k)) (_comp md k)) (range 0 4))
 _clampP p = m.max (m.min p 30.0) 0.01
 _fixedPhi f = float (round (f * 1000.0)) / 1000.0
 _int s d = default d (toInt s)
@@ -683,8 +751,8 @@ _frameWith md0 =
   sc = stepped md0
   rd = md0.frames % 10 == 1
   md = md0 <- (since = sc.since; readSince = if rd sc.since md0.readSince)
-  loom.withEffects md (concat (given md) (concat sc.effects (concat [viewed md, scene.drawing "sh" (viewOf md.sh md)] \
-    (concat (if rd [readState] []) (if (md.frames % 30 == 2) [askTimes] [])))))
+  loom.withEffects md (concat (given md) (concat sc.effects (concat [viewed md, scene.drawing "sh" (viewOf md)] \
+    (concat (if rd [readState] []) (concat (if (md.frames % 30 == 15 && md.ncomp > 1) [readBodies] []) (if (md.frames % 30 == 2) [askTimes] []))))))
 askTimes w =
   _ = scene.timing w "sh" "t"
   Nothing
@@ -692,33 +760,48 @@ askTimes w =
 -- ── The address ─────────────────────────────────────────────────
 
 -- (the settings in the page's address, each only where it is not the
--- default, so the address is a link to what the page shows: shape,
--- points (polygons, stars), ext (stars), aspect (rectangles), n, model,
+-- default, so the address is a link to what the page shows: each
+-- component's shape, points (polygons, stars), ext (stars), aspect
+-- (rectangles), scale and ratio (the second's as c2.shape and so on),
+-- comps (how many), n, model,
 -- att, color, order (bond order), outline, bg, ens, phi (NVT) or P (NPT),
 -- T, steps, gamma (the thermostat's friction: 0, none, NVE))
-queryOf md = _l.flatMap (\p -> p) [_q "shape" (default "" (_l.at kinds md.shape)) "polygon" \
-  , if (md.shape == 2) [] (_q "points" (toString md.points) "4"), if (md.shape /= 1) [] (_q "ext" (_fixed md.ext) (_fixed 1.0)) \
-  , if (md.shape /= 2) [] (_q "aspect" (_fixed md.aspect) (_fixed 3.0)), _q "n" (toString md.count) (toString startCount) \
+queryOf md = _l.flatMap (\p -> p) (concat (_l.flatMap (\k -> _compQuery md k) (_active md)) [_q "comps" (toString md.ncomp) "1" \
+  , _q "n" (toString md.count) (toString startCount) \
   , _q "model" (default "" (_l.at _modelKeys md.model)) "area", _q "att" (if md.att "1" "0") "1" \
-  , _q "color" (default "" (_l.at _colorKeys md.color)) "orientation", if (md.color < 4) [] (_q "order" (toString md.order) "6") \
+  , _q "color" (default "" (_l.at _colorKeys md.color)) "orientation", if (md.color < 4 || md.color > 5) [] (_q "order" (toString md.order) "6") \
   , _q "outline" (if md.outline "1" "0") "1", _q "bg" (default "" (_l.at _bgKeys md.bg)) "light" \
   , if (md.ens == 0) (_q "phi" (_fixed3 md.phi) (_fixed3 phi)) [(key = "ens"; value = "npt"), (key = "P"; value = _fixed3 md.pset)] \
-  , _q "T" (_fixed3 md.temp) (_fixed3 startT), _q "steps" (toString md.steps) (toString steps), _q "gamma" (_fixed3 md.gamma) (_fixed3 gamma)]
+  , _q "T" (_fixed3 md.temp) (_fixed3 startT), _q "steps" (toString md.steps) (toString steps), _q "gamma" (_fixed3 md.gamma) (_fixed3 gamma)])
+-- (component k's keys: shape, points, ext, aspect, scale, ratio; the
+-- first's as they are, the others' after "c2.", "c3.", "c4.")
+_compQuery md k =
+  c = _comp md k
+  d = default (comp 0 4 1.0 3.0) (_l.at startComps k)
+  pre = _prefix k
+  [_q (pre + "shape") (default "" (_l.at kinds c.kind)) (default "" (_l.at kinds d.kind)) \
+  , if (c.kind == 2) [] (_q (pre + "points") (toString c.points) (toString d.points)), if (c.kind /= 1) [] (_q (pre + "ext") (_fixed c.ext) (_fixed d.ext)) \
+  , if (c.kind /= 2) [] (_q (pre + "aspect") (_fixed c.aspect) (_fixed d.aspect)), _q (pre + "scale") (_fixed c.scale) (_fixed 1.0) \
+  , if (md.ncomp == 1) [] (_q (pre + "ratio") (_fixed3 c.ratio) (_fixed3 1.0))]
+_prefix k = if (k == 0) "" ("c" + toString (k + 1) + ".")
 _q k v d = if (v == d) [] [(key = k; value = v)]
 _modelKeys = ["area", "dem"]
-_colorKeys = ["orientation", "speed", "spin", "plain", "order", "phase"]
+_colorKeys = ["orientation", "speed", "spin", "plain", "order", "phase", "component"]
 _bgKeys = ["dark", "light"]
 _ensKeys = ["nvt", "npt"]
 -- (the settings an address asks for (the rest as they are), and the
 -- bodies started anew with them)
 _fromAddress md q = if (len q == 0) (loom.pure md) (_reshaped (_addressed md q))
-_addressed md q = md <- (shape = _named kinds (_qs q "shape") md.shape; points = _qi q "points" md.points 3 8 \
-  ; ext = _qf q "ext" md.ext (0.0 - 0.9) 5.0; aspect = _qf q "aspect" md.aspect 1.0 8.0; count = _qi q "n" md.count 10 10000 \
+_addressed md q = md <- (comps = map (\k -> _compFrom q (_prefix k) (_comp md k)) (range 0 4); ncomp = _qi q "comps" md.ncomp 1 4 \
+  ; count = _qi q "n" md.count 10 10000 \
   ; model = _named _modelKeys (_qs q "model") md.model; att = _flag (_qs q "att") md.att; color = _named _colorKeys (_qs q "color") md.color \
   ; order = _qi q "order" md.order 2 8; outline = _flag (_qs q "outline") md.outline; bg = _named _bgKeys (_qs q "bg") md.bg \
   ; ens = _named _ensKeys (_qs q "ens") md.ens; phi = _clampPhi (_float (_qs q "phi") md.phi); pset = _clampP (_float (_qs q "P") md.pset) \
   ; temp = _clampT (_float (_qs q "T") md.temp); steps = 2 * (_qi q "steps" md.steps 2 64 / 2) \
   ; gamma = m.max (m.min (_float (_qs q "gamma") md.gamma) 10.0) 0.0)
+_compFrom q pre c = c <- (kind = _named kinds (_qs q (pre + "shape")) c.kind; points = _qi q (pre + "points") c.points 3 8 \
+  ; ext = _qf q (pre + "ext") c.ext (0.0 - 0.9) 5.0; aspect = _qf q (pre + "aspect") c.aspect 1.0 8.0 \
+  ; scale = _qf q (pre + "scale") c.scale 0.3 3.0; ratio = _qf q (pre + "ratio") c.ratio 0.01 100.0)
 -- (a query's value for k, as text ("" if none), a number in lo..hi, an
 -- integer in lo..hi)
 _qs q k = default "" (address.param q k)
@@ -742,14 +825,29 @@ _copyLink w =
 
 -- (what a read of the bodies says: the temperature, the pressure, and the
 -- packing fraction from the box)
-_measured md data = _measuredBy md (default (box = 0.0) (_l.at data 0))
+_measured md d = if (d.name == "md.a") (md <- (byComp = map (\k -> _tempsOf md k d.data) (_active md))) \
+  (_measuredBy md (default (box = 0.0) (_l.at d.data 0)))
+-- (component k's temperatures, from its bodies: sum m v^2 / 2 N, and sum
+-- L_z^2 / I_z / N, L_z = 1/2 (q* p)_z)
+_tempsOf md k data =
+  kd = _kindOf md k
+  bs = filter (\b -> b.kind == k) data
+  nb = m.max 1.0 (float (len bs))
+  tr = sum (map (\b -> kd.inertia.w * (b.vel.x * b.vel.x + b.vel.y * b.vel.y)) bs) / (2.0 * nb)
+  lz b = 0.5 * (b.q.w * b.p.z - b.p.w * b.q.z) / (b.q.w * b.q.w + b.q.z * b.q.z)
+  rot = sum (map (\b -> lz b * lz b / kd.inertia.z) bs) / nb
+  (t = tr; r = rot)
 _measuredBy md st = if (st.box <= 0.0) md (_following (md <- (meas = st.temp; measRot = st.trot; measP = st.presAvg \
-  ; measPhi = float md.count * areaOf md / (st.box * st.box); pairsIn = 0.5 * st.pairs; missed = st.missed; measU = st.u / float md.count \
+  ; measPhi = areaTot md / (st.box * st.box); pairsIn = 0.5 * st.pairs; missed = st.missed; measU = st.u / float md.count \
   ; every = mdl.retune md.every md.readSince md.missed0 st listSkin; missed0 = st.missed)))
 _following md = if (md.ens == 0) (md <- (pset = _clampP md.measP)) (md <- (phi = _clampPhi (_fixedPhi md.measPhi)))
--- (point-edge evaluations a pair, from one body's side: area, 2 nv terms of
--- nv edge pairs, at most 24 Gauss points each; DEM, nv terms of 2 nv)
-_evals md = if (md.model == 0) (48 * md.sh.nv * md.sh.nv) (2 * md.sh.nv * md.sh.nv)
+-- (point-edge evaluations a pair, from one body's side, i's and j's
+-- vertices nv_i, nv_j: area, nv_i + nv_j outer edges against the other's
+-- edges, at most 24 Gauss points each, 48 nv_i nv_j; DEM, 2 nv_i nv_j;
+-- for a pair at random, nv the bodies' mean)
+_evals md =
+  nv = sum (map (\k -> float (_nOf md k * (_shOf md k).nv)) (_active md)) / float md.count
+  if (md.model == 0) (48.0 * nv * nv) (2.0 * nv * nv)
 
 -- ── The panel ───────────────────────────────────────────────────
 
@@ -795,12 +893,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<div class=\"sub\">" + toString md.count + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
   + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
-  + "<h2>Shape</h2>" + _seg "shape" md.shape kinds \
-  + (if (md.shape == 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>points</span></div>" + _segFrom "points" md.points 3 8)) \
-  + (if (md.shape /= 1) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>extension</span><span class=\"num\">" + _fixed md.ext \
-      + " (tips " + _fixed (starRatio md.ext) + "&times;)</span></div><input type=\"range\" id=\"ext\" data-on-input=\"ext\" min=\"-0.9\" max=\"5\" step=\"0.05\" value=\"" + toString md.ext + "\">")) \
-  + (if (md.shape /= 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>aspect ratio</span><span class=\"num\">" + _fixed md.aspect \
-      + "</span></div><input type=\"range\" id=\"aspect\" data-on-input=\"aspect\" min=\"1\" max=\"8\" step=\"0.1\" value=\"" + toString md.aspect + "\">")) \
+  + _compPanel md \
   + "<h2>Interaction</h2>" + _seg "model" md.model ["area", "DEM (vertex-edge)"] \
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"att\" data-on-change=\"att\"" + (if md.att " checked" "") \
   + "> attraction (LJ; off: WCA, repulsive only)</label></div>" \
@@ -819,6 +912,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<div class=\"row\"><span>measured pressure</span><span class=\"num\">" + _fixed md.measP + "</span></div>" \
   + "<h2>Temperature</h2><div class=\"row\"><span>set <span class=\"num\">" + _fixed md.temp + "</span></span>" \
   + "<span>measured <span class=\"num\">" + _fixed md.meas + "</span>, turning <span class=\"num\">" + _fixed md.measRot + "</span></span></div>" \
+  + (if (md.ncomp == 1 || len md.byComp == 0) "" ("<div class=\"stats\" id=\"bycomp\">" + join "" (map (\k -> _compTemps md k) (range 0 (len md.byComp))) + "</div>")) \
   + "<div class=\"row\"><span>energy / body</span><span class=\"num\" id=\"energy\">" + _fixed3 md.measU + " + " + _fixed3 (md.meas + 0.5 * md.measRot) \
   + " = " + _fixed3 (md.measU + md.meas + 0.5 * md.measRot) + "</span></div>" \
   + "<input type=\"range\" id=\"temp\" data-on-input=\"temp\" min=\"-1.7\" max=\"0.7\" step=\"0.01\" value=\"" + toString (_log10 md.temp) + "\">" \
@@ -832,7 +926,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<span>time</span><span class=\"num\">" + _fixed1 (float md.stepsDone * dt) + "</span>" \
   + "<span>pairs in reach</span><span class=\"num\">" + toString (round md.pairsIn) + "</span>" \
   + "<span>pairs / s</span><span class=\"num\">" + _big (md.pairsIn * md.fps * float (2 * _pairs md)) + "</span>" \
-  + "<span>point-edge / s</span><span class=\"num\">" + _big (2.0 * md.pairsIn * float (_evals md) * md.fps * float (2 * _pairs md)) + "</span>" \
+  + "<span>point-edge / s</span><span class=\"num\">" + _big (2.0 * md.pairsIn * _evals md * md.fps * float (2 * _pairs md)) + "</span>" \
   + "<span>lists every</span><span class=\"num\">" + toString md.every + " steps</span>" \
   + (if (md.missed > 0.0) ("<span>missed</span><span class=\"num\">" + toString (round md.missed) + "</span>") "") + "</div>" \
   + _timesShown md \
@@ -842,6 +936,27 @@ _timesShown md = if (not md.timed) "<div class=\"keys\">(no GPU timestamps here)
   (if (md.timedFrames == 0) "" ("<h2>GPU ms a frame</h2><div class=\"stats\">" \
     + join "" (map (\t -> "<span>" + t.label + "</span><span class=\"num\">" + _fixed3 t.perFrame + "</span>") md.times) \
     + "<span>sum</span><span class=\"num\">" + _fixed3 (sum (map (\t -> t.perFrame) md.times)) + "</span></div>"))
+-- (the components: how many; with more than one, which the controls
+-- below edit, each's bodies; the edited one's shape, size, and share)
+_compPanel md =
+  c = _comp md md.sel
+  sh = _shOf md md.sel
+  "<h2>Components</h2>" + _seg "ncomp" (md.ncomp - 1) ["1", "2", "3", "4"] \
+  + (if (md.ncomp == 1) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>editing</span></div>" \
+      + _seg "sel" md.sel (map (\k -> default "" (_l.at compNames k) + " &middot; " + toString (_nOf md k)) (_active md)))) \
+  + "<h2>Shape" + (if (md.ncomp == 1) "" (" " + default "" (_l.at compNames md.sel))) + "</h2>" + _seg "shape" c.kind kinds \
+  + (if (c.kind == 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>points</span></div>" + _segFrom "points" c.points 3 8)) \
+  + (if (c.kind /= 1) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>extension</span><span class=\"num\">" + _fixed c.ext \
+      + " (tips " + _fixed (starRatio c.ext) + "&times;)</span></div><input type=\"range\" id=\"ext\" data-on-input=\"ext\" min=\"-0.9\" max=\"5\" step=\"0.05\" value=\"" + toString c.ext + "\">")) \
+  + (if (c.kind /= 2) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>aspect ratio</span><span class=\"num\">" + _fixed c.aspect \
+      + "</span></div><input type=\"range\" id=\"aspect\" data-on-input=\"aspect\" min=\"1\" max=\"8\" step=\"0.1\" value=\"" + toString c.aspect + "\">")) \
+  + "<div class=\"row\" style=\"margin-top:6px\"><span>size</span><span class=\"num\">" + _fixed c.scale + "&times; (mass " + _fixed sh.mass + ")</span></div>" \
+  + "<input type=\"range\" id=\"scale\" data-on-input=\"scale\" min=\"0.3\" max=\"3\" step=\"0.05\" value=\"" + toString c.scale + "\">" \
+  + (if (md.ncomp == 1) "" ("<div class=\"row\" style=\"margin-top:6px\"><span>share (weight)</span><span class=\"num\">" + _fixed c.ratio \
+      + "</span></div><input type=\"range\" id=\"ratio\" data-on-input=\"ratio\" min=\"-2\" max=\"2\" step=\"0.02\" value=\"" + toString (_log10 c.ratio) + "\">"))
+_compTemps md k =
+  t = default (t = 0.0; r = 0.0) (_l.at md.byComp k)
+  "<span>" + default "" (_l.at compNames k) + "</span><span class=\"num\">" + _fixed t.t + ", turning " + _fixed t.r + "</span>"
 _indexOf x xs = default 0 (_l.at (map (\k -> k) (filter (\k -> default 0 (_l.at xs k) == x) (range 0 (len xs)))) 0)
 -- (buttons for the numbers lo to hi, one of them on)
 _segFrom name on lo hi = "<div class=\"seg\">" + join "" (map (\k -> "<button id=\"" + name + toString k + "\" value=\"" + toString k \
