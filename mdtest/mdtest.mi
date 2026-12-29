@@ -30,8 +30,8 @@ _gcd a b = if (b == 0) a (_gcd b (a % b))
 
 paramsOf s = (dt = s.dt; temp = s.temp; gamma = s.gamma; ens = 0; pset = 1.0; boxT = s.start; count = s.count; kMax = s.kMax; nterm = 1 \
   ; dim = s.dim; reach = rcut; width = 0.0; rlist = s.rlist; skin = s.skin; nc = s.nc; start = s.start; side = s.side \
-  ; stride = _coprime s.count (round (0.618 * float s.count)); c1 = s.count; c2 = s.count; c3 = s.count; seed = 0.123)
-kindsOf s = [(inertia = if (s.dim == 3) (x = 1.0; y = 2.0; z = 3.0; w = 1.0) (x = 0.0; y = 0.0; z = 0.5; w = 1.0); geo = (x = 0.0; y = 0.0; z = 0.0; w = 0.0))]
+  ; stride = _coprime s.count (round (0.618 * float s.count)); c1 = s.count; c2 = s.count; c3 = s.count; seed = 0.123; jump = 1.0)
+kindsOf s = [(inertia = if (s.dim == 3) (x = 1.0; y = 2.0; z = 3.0; w = 1.0) (x = 0.0; y = 0.0; z = 0.5; w = 1.0); geo = (x = 0.0; y = 0.0; z = 0.0; w = 0.0); v0 = 0; nv = 0)]
 
 -- (the model: the settings, the steps taken, frames)
 update st msg = msg.kind ->
@@ -72,7 +72,7 @@ _stateRead st x = st.sys ->
 _stateText x = "box " + toString x.box + " pres " + toString x.pres + " presAvg " + toString x.presAvg + " temp " + toString x.temp \
   + " trot " + toString x.trot + " u " + toString x.u + " vir " + toString x.vir + " maxd " + toString x.maxd + " missed " + toString x.missed \
   + " pairs " + toString x.pairs + " steps " + toString x.steps
-_timesShown st d = st <- (timesText = join " " (map (\t -> t.label + " " + toString (t.ms / m.max 1.0 (float d.frames))) d.times))
+_timesShown st d = st <- (timesText = join " " (map (\t -> t.label + " " + toString t.perFrame) d.times))
 _asked st d = if (d.name == "bodies") (st <- (effects = [\w -> _readA w])) st
 _readA w =
   _ = scene.read w "s" "md.a"

@@ -42,20 +42,22 @@ _v4 = shader.vec 4
 -- (its share of the virial, of the energy, its pairs within reach); kind
 body = shader.struct "Body" [_f "pos" _v4, _f "vel" _v4, _f "q" _v4, _f "p" _v4, _f "aux" _v4, _f "kind" shader.i32]
 -- | A kind of body: inertia (principal moments x y z; w the mass), geo
--- (x its circumradius, y its area or volume)
-kind = shader.struct "Kind" [_f "inertia" _v4, _f "geo" _v4]
+-- (x its circumradius, y its area or volume); v0 and nv, where its
+-- shape's vertices start in a model's buffers, and how many
+kind = shader.struct "Kind" [_f "inertia" _v4, _f "geo" _v4, _f "v0" shader.i32, _f "nv" shader.i32]
 -- | What the steps are given: dt, temp, gamma; ens (0 NVT, 1 NPT), pset,
 -- boxT; count, kMax, nterm (a pair's terms), dim (2, 3); reach (two
 -- bodies interact within their circumradii and reach), width (the switch
 -- on their centres' distance, over the last width of that; 0: none),
 -- rlist, skin; nc (cells a side, at most); start (the box to start in),
 -- side (the lattice's), stride (bodies to lattice sites: coprime to
--- count); c1 c2 c3 (the first body of kinds 1, 2, 3)
+-- count); c1 c2 c3 (the first body of kinds 1, 2, 3); seed; jump (the
+-- factor of a jump: see jumped)
 params = shader.struct "MdParams" [_f "dt" shader.f32, _f "temp" shader.f32, _f "gamma" shader.f32, _f "ens" shader.i32 \
   , _f "pset" shader.f32, _f "boxT" shader.f32, _f "count" shader.i32, _f "kMax" shader.i32, _f "nterm" shader.i32 \
   , _f "dim" shader.i32, _f "reach" shader.f32, _f "width" shader.f32, _f "rlist" shader.f32, _f "skin" shader.f32 \
   , _f "nc" shader.i32, _f "start" shader.f32, _f "side" shader.i32, _f "stride" shader.i32 \
-  , _f "c1" shader.i32, _f "c2" shader.i32, _f "c3" shader.i32, _f "seed" shader.f32]
+  , _f "c1" shader.i32, _f "c2" shader.i32, _f "c3" shader.i32, _f "seed" shader.f32, _f "jump" shader.f32]
 -- | The system's state, one: box (its side, as the bodies are), scale
 -- and vscale (the barostat's, for the next step's end); pres (the step's
 -- pressure), presAvg (over about 100 steps); temp, trot (translational,
@@ -372,6 +374,20 @@ startState t b =
   (box = pr.start; scale = 1.0; vscale = 1.0; pres = 0.0; presAvg = 0.0; temp = pr.temp; trot = pr.temp; vir = 0.0; u = 0.0 \
   ; maxd = 0.0; missed = 0.0; pairs = 0.0; seed = pr.seed; steps = 0.0; tick = 0)
 
+-- body i, and the state, with lengths scaled by pr.jump at once (a model
+-- whose bodies are larger, or smaller, at the same packing fraction)
+jumpBody i b =
+  pr = b.params 0
+  me = b.bodies i
+  (pos = v4 (sc3 (xyz me.pos) pr.jump) 0.0; vel = me.vel; q = me.q; p = me.p; aux = me.aux; kind = me.kind)
+jumpState t b =
+  pr = b.params 0
+  st = b.state 0
+  (box = st.box * pr.jump; scale = st.scale; vscale = st.vscale; pres = st.pres; presAvg = st.presAvg; temp = st.temp; trot = st.trot \
+  ; vir = st.vir; u = st.u; maxd = 0.0; missed = st.missed; pairs = st.pairs; seed = st.seed; steps = st.steps; tick = st.tick)
+copyBody i b = b.bodies i
+copyState t b = b.state 0
+
 -- ── The kernels ─────────────────────────────────────────────────
 
 _pin = [_f "params" params]
@@ -387,6 +403,10 @@ sortK = scene.labelled "cells" (scene.kernel [_f "pass" pass, _f "keys" key] sor
 startK = scene.labelled "cells" (scene.kernel (concat _pst [_f "keys" key]) startOf)
 nbrK = scene.labelled "neighbours" (scene.kernel (concat _pst [_f "bodies" body, _f "keys" key, _f "start" shader.i32]) neighbour)
 refK = scene.labelled "neighbours" (scene.kernel [_f "bodies" body] refOf)
+jumpBodyK = scene.labelled "start" (scene.kernel [_f "params" params, _f "bodies" body] jumpBody)
+jumpStateK = scene.labelled "start" (scene.kernel _pst jumpState)
+copyBodyK = scene.labelled "start" (scene.kernel [_f "bodies" body] copyBody)
+copyStateK = scene.labelled "start" (scene.kernel [_f "state" state] copyState)
 -- | The buffers a terms' kernel reads: a model's kernel is made in this
 -- file (see Models), with its functions
 termIns = [_f "params" params, _f "state" state, _f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32]
@@ -438,6 +458,15 @@ _rebuild w sys a s =
   _ = scene.run w sys.id startK (from = from <- (keys = keys); out = "md.start"; n = sys.cells + 2)
   _ = scene.run w sys.id nbrK (from = from <- (bodies = a; keys = keys; start = "md.start"); out = "md.nbr"; n = sys.count * sys.kMax)
   _ = scene.run w sys.id refK (from = (bodies = a); out = "md.ref"; n = sys.count)
+  Nothing
+-- | Effects that scale the bodies in "md.a" and the box in "md.s" by the
+-- parameters' jump (given first), and find the neighbours anew
+jumped sys = Cons (\w -> _jumped w sys) (rebuild sys "md.a" "md.s")
+_jumped w sys =
+  _ = scene.run w sys.id jumpBodyK (from = (params = "md.params"; bodies = "md.a"); out = "md.b"; n = sys.count)
+  _ = scene.run w sys.id jumpStateK (from = (params = "md.params"; state = "md.s"); out = "md.t"; n = 1)
+  _ = scene.run w sys.id copyBodyK (from = (bodies = "md.b"); out = "md.a"; n = sys.count)
+  _ = scene.run w sys.id copyStateK (from = (state = "md.t"); out = "md.s"; n = 1)
   Nothing
 -- | Effects of a step from bodies a, state s to b, t: the model's terms
 -- (its kernel tk; ins adds its own buffers to the names given it), the
