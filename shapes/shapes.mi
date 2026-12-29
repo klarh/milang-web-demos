@@ -23,7 +23,7 @@
 --
 -- Keys: S shape, M model, A attraction, C colouring, O outlines,
 -- B background, up / down (W / X) temperature, space pause, R restart.
-{loom; scene; keys; events; idiomorph} = import "../deps.mi"
+{loom; scene; keys; events; idiomorph; address} = import "../deps.mi"
 m = import "std/math"
 _l = import "std/list"
 shader = scene.shader
@@ -640,7 +640,7 @@ _bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
   ; shape = 0; points = 4; ext = 1.0; aspect = 3.0; sh = shapeFor (shapeSpec 0 4 1.0 3.0); bg = 1; order = 6; jump = 1.0; count = startCount; fpsHist = []; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
-  ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi)
+  ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; addressed = False; link = ""; copied = "")
 -- (the area of one body, rounded by the model's skin; the box for a
 -- packing fraction)
 areaOf md = default 1.0 (_l.at md.sh.areas md.model)
@@ -702,13 +702,16 @@ _jumped md w =
   _ = scene.run w "sh" copyK (from = (bodies = "m"); out = "a"; n = md.count)
   Nothing
 
-update md msg = msg.kind ->
+update md msg = _synced msg.kind (_update md msg)
+_update md msg = msg.kind ->
   "scene.ready" = loom.withEffects (md <- (backend = msg.data.backend; why = msg.data.error)) \
     (if (msg.data.backend == "webgpu") (restart md) [])
   "key" = _keyed (md <- (held = keys.update md.held msg)) msg
   "frame" = _framed md msg.data.dt
   "scene.data" = loom.pure (_measured md msg.data.data)
   "event" = _evented md msg.data
+  "address" = _fromAddress (md <- (addressed = True)) msg.data.query
+  "address.copied" = loom.pure (md <- (copied = if msg.data.ok "link copied" "not copied: the address bar has the link"))
   _ = loom.pure md
 _keyed md msg = if (keys.pressed msg "KeyS") (_reshaped (md <- (shape = (md.shape + 1) % len kinds))) \
   (if (keys.pressed msg "KeyR") (_reshaped md) \
@@ -737,6 +740,7 @@ _evented md d = d.name ->
   "pause" = loom.pure (md <- (paused = not md.paused))
   "restart" = _reshaped md
   "panel" = loom.pure (md <- (panel = not md.panel))
+  "link" = loom.withEffects md [_copyLink]
   "ens" = loom.pure (_ensemble md (_int d.value md.ens))
   "phi" = loom.pure (md <- (phi = _clampPhi (_float d.value md.phi)))
   "pset" = loom.pure (md <- (pset = _clampP (m.pow 10.0 (_float d.value 0.0))))
@@ -762,6 +766,56 @@ _kept dt h = if (dt <= 0.0 || dt > 1.0) h (_l.take 150 (Cons (1.0 / dt) h))
 _smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0.93 * fps + 0.07 / dt))
 _clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
 _frameWith md = loom.withEffects md (concat (stepped md) (concat [scene.drawing "sh" (viewOf md.sh md)] (if (md.frames % 10 == 1) [readA] [])))
+
+-- ── The address ─────────────────────────────────────────────────
+
+-- (the settings in the page's address, each only where it is not the
+-- default, so the address is a link to what the page shows: shape,
+-- points (polygons, stars), ext (stars), aspect (rectangles), n, model,
+-- att, color, order (bond order), outline, bg, ens, phi (NVT) or P (NPT),
+-- T, steps)
+queryOf md = _l.flatMap (\p -> p) [_q "shape" (default "" (_l.at kinds md.shape)) "polygon" \
+  , if (md.shape == 2) [] (_q "points" (toString md.points) "4"), if (md.shape /= 1) [] (_q "ext" (_fixed md.ext) "1.0") \
+  , if (md.shape /= 2) [] (_q "aspect" (_fixed md.aspect) "3.0"), _q "n" (toString md.count) (toString startCount) \
+  , _q "model" (default "" (_l.at _modelKeys md.model)) "area", _q "att" (if md.att "1" "0") "1" \
+  , _q "color" (default "" (_l.at _colorKeys md.color)) "orientation", if (md.color < 4) [] (_q "order" (toString md.order) "6") \
+  , _q "outline" (if md.outline "1" "0") "1", _q "bg" (default "" (_l.at _bgKeys md.bg)) "light" \
+  , if (md.ens == 0) (_q "phi" (_fixed3 md.phi) (_fixed3 phi)) [(key = "ens"; value = "npt"), (key = "P"; value = _fixed3 md.pset)] \
+  , _q "T" (_fixed3 md.temp) (_fixed3 startT), _q "steps" (toString md.steps) (toString steps)]
+_q k v d = if (v == d) [] [(key = k; value = v)]
+_modelKeys = ["area", "dem"]
+_colorKeys = ["orientation", "speed", "spin", "plain", "order", "phase"]
+_bgKeys = ["dark", "light"]
+_ensKeys = ["nvt", "npt"]
+-- (the settings an address asks for (the rest as they are), and the
+-- bodies started anew with them)
+_fromAddress md q = if (len q == 0) (loom.pure md) (_reshaped (_addressed md q))
+_addressed md q = md <- (shape = _named kinds (_qs q "shape") md.shape; points = _qi q "points" md.points 3 8 \
+  ; ext = _qf q "ext" md.ext (0.0 - 0.9) 5.0; aspect = _qf q "aspect" md.aspect 1.0 8.0; count = _qi q "n" md.count 10 10000 \
+  ; model = _named _modelKeys (_qs q "model") md.model; att = _flag (_qs q "att") md.att; color = _named _colorKeys (_qs q "color") md.color \
+  ; order = _qi q "order" md.order 2 8; outline = _flag (_qs q "outline") md.outline; bg = _named _bgKeys (_qs q "bg") md.bg \
+  ; ens = _named _ensKeys (_qs q "ens") md.ens; phi = _clampPhi (_float (_qs q "phi") md.phi); pset = _clampP (_float (_qs q "P") md.pset) \
+  ; temp = _clampT (_float (_qs q "T") md.temp); steps = 2 * (_qi q "steps" md.steps 2 64 / 2))
+-- (a query's value for k, as text ("" if none), a number in lo..hi, an
+-- integer in lo..hi)
+_qs q k = default "" (address.param q k)
+_qf q k d lo hi = m.max (m.min (_float (_qs q k) d) hi) lo
+_qi q k d lo hi = _clampI (_int (_qs q k) d) lo hi
+_named names v d = default d (_l.at (filter (\k -> default "" (_l.at names k) == v) (range 0 (len names))) 0)
+_flag v d = if (v == "1") True (if (v == "0") False d)
+_clampI x lo hi = if (x < lo) lo (if (x > hi) hi x)
+-- (after a key or a control, the address made the settings' link, once it
+-- has been read; not each frame: browsers limit how often it may change)
+_synced kind r = if ((kind == "key" || kind == "event" || kind == "address") && r.model.addressed) (_linked r (queryOf r.model)) r
+_linked r q =
+  l = join "&" (map (\p -> p.key + "=" + p.value) q)
+  if (l == r.model.link) r (r <- (model = r.model <- (link = l; copied = ""); effects = concat r.effects [_setAddress q]))
+_setAddress q w =
+  _ = address.setQuery w q
+  Nothing
+_copyLink w =
+  _ = address.copy w "link"
+  Nothing
 
 -- (what a read of the bodies says: the temperature, the pressure, and the
 -- packing fraction from the box)
@@ -804,12 +858,14 @@ _style = "<style>body{margin:0}" \
   + "#panel button.on{background:#d9b26a;color:#14171f;border-color:#d9b26a}#panel input[type=range]{width:100%;accent-color:#d9b26a}" \
   + "#panel .row{display:flex;justify-content:space-between;align-items:baseline}#panel .num{font-variant-numeric:tabular-nums;color:#e8eef8}" \
   + "#panel .stats{display:grid;grid-template-columns:auto auto;gap:2px 10px;font-variant-numeric:tabular-nums}#panel .stats span:nth-child(odd){color:#7d8aa0}" \
-  + "#panel .keys{font-size:11px;color:#6d7890;margin-top:10px}#panel label{cursor:pointer}" \
+  + "#panel .keys{font-size:11px;color:#6d7890;margin-top:10px}#panel label{cursor:pointer}#panel .note{font-size:11px;color:#7d8aa0}" \
   + "#show{position:fixed;top:12px;right:12px;font:12px system-ui,sans-serif;color:#cdd6e4;background:rgba(14,18,28,.82);" \
   + "border:1px solid rgba(140,160,200,.25);border-radius:8px;padding:5px 10px;cursor:pointer}</style>"
 _shown = "<button id=\"show\" data-on-click=\"panel\">parameters</button>"
 _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones stuff</h1>" \
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
+  + "<div class=\"row\" style=\"margin-bottom:6px\"><button id=\"link\" data-on-click=\"link\" title=\"the address bar always holds these settings\">copy link</button>" \
+  + "<span class=\"note\">" + md.copied + "</span></div>" \
   + "<div class=\"sub\">" + toString md.count + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
   + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
@@ -863,4 +919,5 @@ main world =
   _ = scene.open world (id = "sh"; width = 640; height = 640; backend = "webgpu")
   _ = scene.frames world "sh" "frame"
   _ = keys.listen world "keys"
+  _ = address.read world "start"
   loom.run world (init = loom.pure init; update = update; view = view; render = idiomorph.morph)
