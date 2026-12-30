@@ -93,12 +93,13 @@ polyOf b k =
 -- (each body as drawn, in the view's frame (the scene turned by the view's
 -- quaternion about the box's centre; the camera fixed): pos (xyz; w its
 -- kind), q, its turn in that frame, and col (x its speed as its energy
--- has it, v sqrt m; y its spin, |omega| sqrt (I / 2) averaged; z w its z
--- axis's x and y in the box's frame, for colouring by orientation: the
--- view turning leaves colours be))
-drawn = shader.struct "Drawn" [shader.field "pos" (shader.vec 4), shader.field "q" (shader.vec 4), shader.field "col" (shader.vec 4)]
+-- has it, v sqrt m; y its spin, |omega| sqrt (I / 2) averaged), and turn
+-- (xyz: its faces' sixth powers along the box's axes, scaled, for colouring
+-- by orientation alike for turns a symmetry apart: see _turnScale; in the
+-- box's frame, so the view turning leaves colours be))
+drawn = shader.struct "Drawn" [shader.field "pos" (shader.vec 4), shader.field "q" (shader.vec 4), shader.field "col" (shader.vec 4), shader.field "turn" (shader.vec 4)]
 drawIns = [shader.field "params" mdl.params, shader.field "state" mdl.state, shader.field "bodies" mdl.body, shader.field "kinds" mdl.kind \
-  , shader.field "base" mdl.size, shader.field "cam" (shader.vec 4)]
+  , shader.field "base" mdl.size, shader.field "cam" (shader.vec 4), shader.field "geo" (shader.vec 4)]
 
 v3 x y z = (x = x; y = y; z = z)
 xyz v = (x = v.x; y = v.y; z = v.z)
@@ -422,8 +423,17 @@ viewOfBody i0 b =
   rq = b.cam 0
   h = 0.5 * st.box
   p = mdl.rotate rq (v3 (me.pos.x - h) (me.pos.y - h) (me.pos.z - h))
-  a = mdl.rotate me.q (v3 0.0 0.0 1.0)
-  (pos = (x = p.x; y = p.y; z = p.z; w = float me.kind); q = mdl.qmul rq me.q; col = (x = m.sqrt (mi.w * dot3 v v / 3.0); y = rot; z = a.x; w = a.y))
+  -- (its faces' sixth powers along the box's axes, from their mean, over
+  -- its shape's turnScale: see _turnScale)
+  sp = spOf b 0.0
+  po = polyOf b me.kind
+  go f c = if (f >= po.nf) c (go (f + 1) (_sixths c (mdl.rotate me.q (xyz (faceOf b sp (po.f0 + f)).n))))
+  c = go 0 (v3 0.0 0.0 0.0)
+  mean = float po.nf / 7.0
+  sc = 1.0 / m.max kd.geo.w 0.000001
+  (pos = (x = p.x; y = p.y; z = p.z; w = float me.kind); q = mdl.qmul rq me.q; col = (x = m.sqrt (mi.w * dot3 v v / 3.0); y = rot; z = 0.0; w = 0.0) \
+  ; turn = (x = (c.x - mean) * sc; y = (c.y - mean) * sc; z = (c.z - mean) * sc; w = 0.0))
+_sixths c n = v3 (c.x + _pow6 n.x) (c.y + _pow6 n.y) (c.z + _pow6 n.z)
 
 -- (named, so the kernels are compiled with the program)
 demTerms t b = mdl.termOf demModel t b
@@ -457,6 +467,29 @@ shapeOf k s sk =
   ; nv = len vs; nf = len sol.faces; ne = len sol.edges; mass = vol; moments = mo; circ = circ; bond = sol.bond \
   ; rounded = vol + sol.area * s * s * sk + sol.meanc * s * sk * sk + 4.18879020 * sk * sk * sk; spacing = 2.0 * circ + 1.3 \
   ; nodes = map (\f -> faceNodes (map (\i -> _at vs i) f)) sol.faces)
+-- (colouring by orientation: c_k = sum over the faces of (R n)_k^6, k the
+-- box's x, y, z, and R the body's turn: a symmetry of the shape permutes
+-- its faces, so turns a symmetry apart have the same c, whatever the
+-- shape (sixth powers: the least that every point group's shapes have
+-- not alike in every turn, as the icosahedral ones' fourth powers are). c
+-- is about nf / 7 (the mean of x^6 over the sphere); turnScale is the most
+-- it is from that over 600 turns (an R3 sequence, Shoemake's map), so the
+-- colours span each shape's own range)
+_turnScale ns =
+  mean = float (len ns) / 7.0
+  dev q = fold (\a k -> m.max a (m.abs (_sixth ns q k - mean))) 0.0 [0, 1, 2]
+  fold (\a j -> m.max a (dev (_turnAt j))) 0.0 (range 0 600)
+_sixth ns q k = fold (\a n -> a + _pow6 (_axisOf (mdl.rotate q n) k)) 0.0 ns
+_axisOf v k = if (k == 0) v.x (if (k == 1) v.y v.z)
+_pow6 x = x * x * x * x * x * x
+_turnAt j =
+  u1 = _fract (0.5 + 0.8191725134 * float j)
+  u2 = _fract (0.5 + 0.6710436067 * float j)
+  u3 = _fract (0.5 + 0.5497004779 * float j)
+  a = m.sqrt (1.0 - u1)
+  b = m.sqrt u1
+  (x = a * m.sin (6.2831853 * u2); y = a * m.cos (6.2831853 * u2); z = b * m.sin (6.2831853 * u3); w = b * m.cos (6.2831853 * u3))
+_fract x = x - floor x
 
 -- the volume model's quadrature points on a face (its vertices P, in
 -- order; body frame): a quadrilateral, a 3 x 3 Gauss tensor on it, cut
@@ -571,18 +604,17 @@ placedWith tint v =
   bd = v.inst
   p = xyz bd.pos + mdl.rotate bd.q v.pos
   (clip = v.proj * (v.view * (x = p.x; y = p.y; z = p.z; w = 1.0)); pos = p; normal = mdl.rotate bd.q v.normal; tint = tint bd)
--- the colourings: one colour; by component; by turn (the body's z axis,
--- its components' sizes as red, green, blue: bodies turned alike share a
--- colour); by speed; by spin
+-- the colourings: one colour; by component; by turn (red, green, blue
+-- from its faces' sixth powers along x, y, z: bodies turned alike, or a
+-- symmetry of their shape apart, share a colour); by speed; by spin
 colorings = ["plain", "component", "orientation", "speed", "spin"]
 _colorKeys = ["plain", "component", "orientation", "speed", "spin"]
 _plain bd = (x = 0.86; y = 0.64; z = 0.3)
 _byKind bd =
   k = bd.pos.w
   if (k < 0.5) (x = 0.88; y = 0.64; z = 0.26) (if (k < 1.5) (x = 0.22; y = 0.62; z = 0.72) (if (k < 2.5) (x = 0.84; y = 0.36; z = 0.46) (x = 0.52; y = 0.46; z = 0.82)))
-_byTurn bd =
-  a = v3 bd.col.z bd.col.w (m.sqrt (m.max 0.0 (1.0 - bd.col.z * bd.col.z - bd.col.w * bd.col.w)))
-  (x = 0.15 + 0.85 * m.abs a.x; y = 0.15 + 0.85 * m.abs a.y; z = 0.15 + 0.85 * m.abs a.z)
+_byTurn bd = (x = _turnCh bd.turn.x; y = _turnCh bd.turn.y; z = _turnCh bd.turn.z)
+_turnCh t = 0.12 + 0.88 * (0.5 + 0.5 * m.max (0.0 - 1.0) (m.min 1.0 t))
 _bySpeed bd =
   s = m.min (bd.col.x / 2.5) 1.0
   (x = 0.12 + 0.88 * m.min (1.6 * s) 1.0; y = 0.18 + 0.72 * s * s; z = 0.7 - 0.55 * s)
@@ -606,7 +638,7 @@ placedSpeed v = placedWith _bySpeed v
 placedSpin v = placedWith _bySpin v
 _bodiesBy f p = scene.item "" |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded p
 -- (by colouring, then opaque or additive)
-bodyItems = [_bodiesBy placedPlain litBy, _bodiesBy placedPlain addBy, _bodiesBy placedKind litBy, _bodiesBy placedKind addBy \
+bodyItems = comptime [_bodiesBy placedPlain litBy, _bodiesBy placedPlain addBy, _bodiesBy placedKind litBy, _bodiesBy placedKind addBy \
   , _bodiesBy placedTurn litBy, _bodiesBy placedTurn addBy, _bodiesBy placedSpeed litBy, _bodiesBy placedSpeed addBy \
   , _bodiesBy placedSpin litBy, _bodiesBy placedSpin addBy]
 meshName k mode = (if (mode == 0) "rounded" "ball") + toString k
@@ -694,7 +726,7 @@ kindsOf md = map (\k -> _kindOf md k) (_active md)
 _kindOf md k =
   sh = _shOf md k
   (inertia = (x = default 0.0 (_l.at sh.moments 0); y = default 0.0 (_l.at sh.moments 1); z = default 0.0 (_l.at sh.moments 2); w = sh.mass) \
-  ; geo = (x = sh.circ; y = sh.rounded; z = bondOf sh; w = 0.0); v0 = _sumTo md k (\sh -> sh.nv); nv = sh.nv)
+  ; geo = (x = sh.circ; y = sh.rounded; z = bondOf sh; w = _turnScale sh.normals); v0 = _sumTo md k (\sh -> sh.nv); nv = sh.nv)
 _sumTo md k f = sum (map (\j -> f (_shOf md j)) (range 0 k))
 
 -- (the model's buffer, geo (see termIns), and each kind's first body,
@@ -759,7 +791,7 @@ viewed md w =
   _ = scene.buffer w "s3" "cam" (shader.vec 4) [md.rot]
   _ = map (\k -> _viewedKind w md k) (filter (\k -> _nOf md k > 0) (_active md))
   Nothing
-_viewedKind w md k = scene.run w "s3" viewK (from = (params = "md.params"; state = "md.s"; bodies = "md.a"; kinds = "md.kinds"; base = "vbase" + toString k; cam = "cam") \
+_viewedKind w md k = scene.run w "s3" viewK (from = (params = "md.params"; state = "md.s"; bodies = "md.a"; kinds = "md.kinds"; base = "vbase" + toString k; cam = "cam"; geo = "geo") \
   ; out = "view" + toString k; n = _nOf md k)
 skipped w =
   _ = scene.skip w "s3"
