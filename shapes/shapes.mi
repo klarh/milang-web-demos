@@ -562,7 +562,7 @@ _bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
   ; comps = startComps; ncomp = 1; sel = 0; shs = [shapeFor (comp 0 4 1.0 3.0)]; bg = 1; order = 6; jump = 1.0; count = startCount; fpsHist = []; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
-  ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; addressed = False; link = ""; copied = ""; times = []; timedFrames = 0; timed = True \
+  ; ens = 0; blown = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; addressed = False; link = ""; copied = ""; times = []; timedFrames = 0; timed = True \
   ; since = 0; every = 4; readSince = 1; missed0 = 0.0; missed = 0.0; measRot = startT; pairsIn = 0.0; measU = 0.0; gamma = gamma; byComp = [])
 -- (component k's settings and shape; the components used)
 _comp md k = default (comp 0 4 1.0 3.0) (_l.at md.comps k)
@@ -681,7 +681,7 @@ _update md msg = msg.kind ->
     (if (msg.data.backend == "webgpu") (restart md) [])
   "key" = _keyed (md <- (held = keys.update md.held msg)) msg
   "frame" = _framed md msg.data.dt
-  "scene.data" = loom.pure (_measured md msg.data)
+  "scene.data" = _dataIn md msg.data
   "event" = _evented md msg.data
   "address" = _fromAddress (md <- (addressed = True)) msg.data.query
   "scene.times" = loom.pure (md <- (times = msg.data.times; timedFrames = msg.data.frames; timed = msg.data.timed))
@@ -825,6 +825,15 @@ _copyLink w =
 
 -- (what a read of the bodies says: the temperature, the pressure, and the
 -- packing fraction from the box)
+-- (a buffer read back: the state measured, unless the system blew up
+-- (numbers NaN or infinite: bodies squeezed so hard the forces outran the
+-- step), when it starts again, counted)
+_dataIn md d = if (_sound d) (loom.pure (_measured md d)) (_reshaped (md <- (blown = md.blown + 1)))
+_sound d = (_l.at d.data 0) ->
+  Nothing = True
+  Just {val = st} = if (d.name == "md.s") (mdl.healthy st) (if (d.name == "md.a") (mdl.bodiesHealthy d.data) True)
+_blownNote md = if (md.blown > 0) ("<div class=\"sub\" style=\"color:#e8a33c\">squeezed too hard: the bodies blew up (forces too large for the time step), so they started again" \
+  + (if (md.blown > 1) (" (" + toString md.blown + " times)") "") + "</div>") ""
 _measured md d = if (d.name == "md.a") (md <- (byComp = map (\k -> _tempsOf md k d.data) (_active md))) \
   (_measuredBy md (default (box = 0.0) (_l.at d.data 0)))
 -- (component k's temperatures, from its bodies: sum m v^2 / 2 N, and sum
@@ -890,7 +899,7 @@ _panel md = "<div id=\"panel\"><div class=\"row\"><h1>Polygons of Lennard-Jones 
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
   + "<div class=\"row\" style=\"margin-bottom:6px\"><button id=\"link\" data-on-click=\"link\" title=\"the address bar always holds these settings\">copy link</button>" \
   + "<span class=\"note\">" + md.copied + "</span></div>" \
-  + "<div class=\"sub\">" + toString md.count + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" \
+  + "<div class=\"sub\">" + toString md.count + " bodies whose areas interact as Lennard-Jones material; packing fraction counts each body rounded by its skin (" + _fixed3 (default 0.0 (_l.at skins md.model)) + ", WCA's equivalent)</div>" + _blownNote md \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
   + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
   + _compPanel md \

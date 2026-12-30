@@ -640,7 +640,7 @@ comp solid = (solid = solid; scale = 1.0; ratio = 1.0)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT; measRot = startT \
   ; comps = [comp 1]; ncomp = 1; shs = [_cube]; count = startCount; att = True; model = 0; mode = 0; radius = 1.0; additive = False; glow = 0.12 \
   ; color = 0; bg = 0; rot = startRot; zoom = 1.9; drag = Nothing; box = 0.0; steps = steps; paused = False; gamma = gamma \
-  ; ens = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; measU = 0.0; pairsIn = 0.0; missed = 0.0 \
+  ; ens = 0; blown = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; measU = 0.0; pairsIn = 0.0; missed = 0.0 \
   ; since = 0; every = 2; readSince = 1; missed0 = 0.0; fps = 0.0; fpsHist = []; panel = True \
   ; addressed = False; link = ""; copied = ""; times = []; timed = True)
 _comp md k = default (comp 1) (_l.at md.comps k)
@@ -781,7 +781,7 @@ _update md msg = msg.kind ->
   "key" = _keyed (md <- (held = keys.update md.held msg)) msg
   "frame" = _framed md msg.data.dt
   "pointer" = loom.pure (_pointed md msg.data)
-  "scene.data" = loom.pure (_measured md msg.data)
+  "scene.data" = _dataIn md msg.data
   "event" = _evented md msg.data
   "address" = _fromAddress (md <- (addressed = True)) msg.data.query
   "scene.times" = loom.pure (md <- (times = msg.data.times; timed = msg.data.timed))
@@ -858,6 +858,15 @@ _frameWith md0 =
   md = md0 <- (since = sc.since; readSince = if rd sc.since md0.readSince; box = if (md0.box > 0.0) md0.box (sysOf md0).start)
   loom.withEffects md (concat (given md) (concat sc.effects (concat [viewed md, scene.drawing "s3" (viewOf md)] \
     (concat (if rd [readState] []) (if (md.frames % 30 == 2) [askTimes] [])))))
+-- (a buffer read back: the state measured, unless the system blew up
+-- (numbers NaN or infinite: bodies squeezed so hard the forces outran the
+-- step), when it starts again, counted)
+_dataIn md d = if (_sound d) (loom.pure (_measured md d)) (_reshaped (md <- (blown = md.blown + 1)))
+_sound d = (_l.at d.data 0) ->
+  Nothing = True
+  Just {val = st} = if (d.name == "md.s") (mdl.healthy st) (if (d.name == "md.a") (mdl.bodiesHealthy d.data) True)
+_blownNote md = if (md.blown > 0) ("<div class=\"sub\" style=\"color:#e8a33c\">squeezed too hard: the bodies blew up (forces too large for the time step), so they started again" \
+  + (if (md.blown > 1) (" (" + toString md.blown + " times)") "") + "</div>") ""
 _measured md d = _measuredBy md (default (box = 0.0) (_l.at d.data 0))
 _measuredBy md st = if (st.box <= 0.0) md (_following (md <- (meas = st.temp; measRot = st.trot; measP = st.presAvg; box = st.box \
   ; measPhi = volTot md / (st.box * st.box * st.box); pairsIn = 0.5 * st.pairs; missed = st.missed; measU = st.u / float md.count \
@@ -952,7 +961,7 @@ _panel md =
   + "<button id=\"hide\" data-on-click=\"panel\" title=\"hide\">&times;</button></div>" \
   + "<div class=\"row\" style=\"margin-bottom:6px\"><button id=\"link\" data-on-click=\"link\" title=\"the address bar always holds these settings\">copy link</button>" \
   + "<span class=\"note\">" + md.copied + "</span></div>" \
-  + "<div class=\"sub\">" + toString md.count + " " + sh.name + "s, " + (if (md.model == 0) "of Lennard-Jones stuff: LJ integrated over both volumes" "DEM: LJ between each vertex and face, and each pair of edges") + "; drag to turn the view</div>" \
+  + "<div class=\"sub\">" + toString md.count + " " + sh.name + "s, " + (if (md.model == 0) "of Lennard-Jones stuff: LJ integrated over both volumes" "DEM: LJ between each vertex and face, and each pair of edges") + "; drag to turn the view</div>" + _blownNote md \
   + (if (md.backend /= "webgpu" && md.backend /= "") ("<p>This needs WebGPU (compute), and the browser gave " + md.backend + ": " + md.why + "</p>") "") \
   + "<h2>Bodies</h2>" + _seg "count" (_indexOf md.count counts) (map toString counts) \
   + "<h2>Shape</h2>" + _seg "solid" (_comp md 0).solid (map (\s -> s.name) solids) \

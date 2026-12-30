@@ -540,6 +540,16 @@ lj b pr me o d c =
 ljTerms t b = termOf lj t b
 ljK = scene.labelled "terms" (scene.kernel termIns ljTerms)
 
+-- | Whether a state read back is whole: its numbers numbers, and finite.
+-- A system that blew up (bodies squeezed so hard the forces outran the
+-- step) has NaN or infinite numbers, which come back as nothing.
+healthy st = _allFinite [st.box, st.scale, st.pres, st.presAvg, st.temp, st.trot, st.vir, st.u, st.maxd, st.pairs]
+-- | Whether x is a finite number (not NaN, nor nothing)
+finite x = if (typeOf x == "Float" || typeOf x == "Int") (if (x == x) (x < 1.0e30 && x > 0.0 - 1.0e30) False) False
+-- | Whether bodies read back are whole: each position and velocity finite
+bodiesHealthy bs = fold (\ok b -> if ok (_allFinite [b.pos.x, b.pos.y, b.pos.z, b.vel.x, b.vel.y, b.vel.z]) False) True bs
+_allFinite xs = fold (\ok x -> if ok (finite x) False) True xs
+
 -- | The steps between neighbour lists, from a state st read since steps
 -- after a list was made: as many as keep the largest displacement under
 -- 0.3 of the skin at the rate seen (1 to 50), halved after a miss
