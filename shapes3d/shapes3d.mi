@@ -559,8 +559,12 @@ bondOf sh = cubeBond / sh.bond
 -- a spheropolyhedron's mesh: the core grown by r (as plato draws them):
 -- each face moved out along its normal; each edge a strip of a cylinder,
 -- its normal turning from one face's to the other's; each vertex a patch
--- of a sphere, a fan between its faces' normals (arcs subdivided)
-arcs = 4
+-- of a sphere, a fan between its faces' normals. As plato's, coarse (an
+-- arc a segment: the chord strays from the arc by r (1 - cos(a / 2)), a
+-- the angle between the faces' normals: 0.08 r for a cube's edges): the
+-- roundness is in the shading, each pixel's normal the vertices'
+-- interpolated and made unit again (unitN)
+arcs = 1
 roundedMesh sh r =
   parts = concat (map (\k -> _facePart sh r k) (range 0 sh.nf)) (concat (map (\e -> _edgePart sh r e) sh.edges) (map (\k -> _vertexPart sh r k) (range 0 sh.nv)))
   _joined parts
@@ -626,7 +630,10 @@ _bySpin bd =
 -- default directional lights (each along its direction, as bright as it is
 -- long), fixed to the viewer as the camera is, no specular; additive: the
 -- tint, times the item's colour (its strength), unlit)
-litBy s = _lamps s.tint s.normal
+litBy s = _lamps s.tint (unitN s.normal)
+unitN n =
+  l = m.sqrt (n.x * n.x + n.y * n.y + n.z * n.z)
+  (x = n.x / l; y = n.y / l; z = n.z / l)
 _lamps tint n =
   lamp lx ly lz = m.max 0.0 (0.0 - (n.x * lx + n.y * ly + n.z * lz))
   k = 0.25 + lamp 0.4 (0.0 - 0.4) (0.0 - 0.4) + lamp (0.0 - 0.25) (0.0 - 0.0625) (0.0 - 0.25) + lamp 0.0 0.125 (0.0 - 0.125)
@@ -702,7 +709,8 @@ _gWith vw p nv c dp miss =
 gMesh s =
   vw = s.view
   p = vw * (x = s.pos.x; y = s.pos.y; z = s.pos.z; w = 1.0)
-  nv = vw * (x = s.normal.x; y = s.normal.y; z = s.normal.z; w = 0.0)
+  un = unitN s.normal
+  nv = vw * (x = un.x; y = un.y; z = un.z; w = 0.0)
   _gOf vw p nv (litBy s)
 gBall s =
   b = _ballAt s
