@@ -22,8 +22,8 @@
 -- target), its scale applied at the next step's end.
 --
 -- Neighbours: each body's within rlist (= the largest reach + skin), kMax
--- a body, from a cell list (each body's cell, a bitonic sort of (cell,
--- body) in passes, each cell's start by binary search), rebuilt every
+-- a body, from a cell list (the bodies sorted by cell on the GPU,
+-- scene.order, each cell's start by binary search), rebuilt every
 -- few steps; the steps between are counted on the GPU when a body moved
 -- further than half the skin (missed: should stay 0).
 
@@ -76,7 +76,6 @@ term = shader.struct "Term" [_f "f" _v4, _f "t" _v4]
 red = shader.struct "Red" [_f "a" _v4, _f "b" _v4]
 size = shader.struct "Size" [_f "n" shader.i32, _f "pad" shader.i32]
 key = shader.struct "Key" [_f "k" shader.i32, _f "i" shader.i32]
-pass = shader.struct "Pass" [_f "kk" shader.i32, _f "jj" shader.i32]
 
 -- ── Vectors and quaternions (GPU and CPU alike) ─────────────────
 
@@ -316,23 +315,11 @@ _cellOf pr st n p =
   _cell1 st n w.x + n * (_cell1 st n w.y + (if (pr.dim == 3) (n * _cell1 st n w.z) 0))
 _cell1 st n x = clampI (floorInt (x / st.box * float n)) 0 (n - 1)
 _wrapI a n = (a % n + n) % n
--- (each body's cell and itself; past count, last)
-keyOf t b =
+-- (each body's cell: sorted by, the bodies of a cell in order of index)
+cellKey t b =
   pr = b.params 0
   st = b.state 0
-  n = cellsOf pr st
-  (k = if (t < pr.count) (_cellOf pr st n (xyz (b.bodies t).pos)) 1000000000; i = t)
--- (a pass of the bitonic sort: kk the blocks' size, jj the partner's
--- distance; ascending blocks where t / kk is even)
-sorted t b =
-  ps = b.pass 0
-  l = if ((t / ps.jj) % 2 == 0) (t + ps.jj) (t - ps.jj)
-  x = b.keys t
-  y = b.keys l
-  up = (t / ps.kk) % 2 == 0
-  less = x.k < y.k || (x.k == y.k && x.i < y.i)
-  mine = if (t < l) (if up less (not less)) (if up (not less) less)
-  if mine x y
+  _cellOf pr st (cellsOf pr st) (xyz (b.bodies t).pos)
 -- (the first sorted body in cell c or later: a binary search; past the
 -- cells, count)
 startOf c b =
@@ -454,8 +441,8 @@ revK = comptime (scene.labelled "neighbours" (scene.kernel [_f "params" params, 
 reduce0K = comptime (scene.labelled "sums" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "ref" _v4]) reduce0))
 reduceNK = comptime (scene.labelled "sums" (scene.kernel [_f "size" size, _f "part" red] reduceN))
 stateK = comptime (scene.labelled "sums" (scene.kernel (concat _pst [_f "part" red]) nextState))
-keyK = comptime (scene.labelled "cells" (scene.kernel (concat _pst [_f "bodies" body]) keyOf))
-sortK = comptime (scene.labelled "cells" (scene.kernel [_f "pass" pass, _f "keys" key] sorted))
+-- (its (key; index) pairs read as keys (k; i), the same layout)
+orderK = comptime (scene.labelled "cells" (scene.order (concat _pst [_f "bodies" body]) cellKey))
 startK = comptime (scene.labelled "cells" (scene.kernel (concat _pst [_f "keys" key]) startOf))
 nbrK = comptime (scene.labelled "neighbours" (scene.kernel (concat _pst [_f "bodies" body, _f "keys" key, _f "start" shader.i32]) neighbour))
 refK = comptime (scene.labelled "neighbours" (scene.kernel [_f "bodies" body] refOf))
@@ -471,35 +458,28 @@ termIns = [_f "params" params, _f "state" state, _f "bodies" body, _f "kinds" ki
 -- ── The system, on the CPU ──────────────────────────────────────
 
 -- | A system's sizes from its settings s: count, dim, kMax, nterm,
--- rlist, start (box): the sort's length (a power of two) and passes,
--- the cells' most, and the sums' sizes
+-- rlist, start (box): the cells' most, and the sums' sizes
 plan s =
-  pw = _pow2 s.count 1
   ncMax = m.max 1 (_fit (s.start * 1.5) s.rlist 0)
   cells = if (s.dim == 3) (ncMax * ncMax * ncMax) (ncMax * ncMax)
-  s <- (pow = pw; passes = _passes pw; nc = ncMax; cells = cells; sums = _sums s.count; half = False)
+  s <- (nc = ncMax; cells = cells; sums = _sums s.count; half = False)
 -- | A system planned (plan) whose pairs are each done once, by the body of
 -- the lower index: its model's kernel made with termHalf
 -- (a halved system's pairs are summed by workgroups from reduceFrom terms a pair)
 reduceFrom = 64
 halved sys = sys <- (half = True)
-_pow2 n p = if (p >= n) p (_pow2 n (2 * p))
 _fit len0 r k = if (float (k + 1) * r > len0) k (_fit len0 r (k + 1))
-_passes pw = _l.flatMap (\kk -> map (\jj -> (kk = kk; jj = jj)) (_halves (kk / 2))) (_doubles 2 pw)
-_doubles k pw = if (k > pw) [] (Cons k (_doubles (2 * k) pw))
-_halves j = if (j < 1) [] (Cons j (_halves (j / 2)))
 -- (each sum's length: n / 64, rounded up, to 1)
 _sums n = if (n <= 1) [] (Cons ((n + 63) / 64) (_sums ((n + 63) / 64)))
 
 -- | Effects (w -> Nothing) that set a system up: its parameters (pr, a
--- record of params' fields), kinds, the sort's passes, the bodies spawned
+-- record of params' fields), kinds, the bodies spawned
 -- into "md.a" and the state into "md.s", and the neighbours found
 setup sys pr kinds = Cons (\w -> _setup w sys pr kinds) (rebuild sys "md.a" "md.s")
 _setup w sys pr kinds =
   _ = scene.buffer w sys.id "md.params" params [pr]
   _ = scene.buffer w sys.id "md.kinds" kind kinds
   _ = scene.buffer w sys.id "md.mode" size [(n = if sys.half 1 0; pad = 0)]
-  _ = map (\k -> scene.buffer w sys.id ("md.pass" + toString k) pass [default (kk = 2; jj = 1) (_l.at sys.passes k)]) (range 0 (len sys.passes))
   _ = map (\k -> scene.buffer w sys.id ("md.size" + toString k) size [(n = _sizeIn sys k; pad = 0)]) (range 0 (len sys.sums))
   _ = scene.run w sys.id spawnK (from = (params = "md.params"; kinds = "md.kinds"); out = "md.a"; n = sys.count)
   _ = scene.run w sys.id startStateK (from = (params = "md.params"); out = "md.s"; n = 1)
@@ -515,9 +495,8 @@ _given w sys pr =
 rebuild sys a s = [\w -> _rebuild w sys a s]
 _rebuild w sys a s =
   from = (params = "md.params"; state = s)
-  _ = scene.run w sys.id keyK (from = from <- (bodies = a); out = "md.k0"; n = sys.pow)
-  _ = map (\k -> scene.run w sys.id sortK (from = (pass = "md.pass" + toString k; keys = if (k % 2 == 0) "md.k0" "md.k1"); out = if (k % 2 == 0) "md.k1" "md.k0"; n = sys.pow)) (range 0 (len sys.passes))
-  keys = if (len sys.passes % 2 == 0) "md.k0" "md.k1"
+  _ = scene.run w sys.id orderK (from = from <- (bodies = a); out = "md.keys"; n = sys.count)
+  keys = "md.keys"
   _ = scene.run w sys.id startK (from = from <- (keys = keys); out = "md.start"; n = sys.cells + 2)
   _ = scene.run w sys.id nbrK (from = from <- (bodies = a; keys = keys; start = "md.start"); out = "md.nbr"; n = sys.count * sys.kMax)
   _ = scene.run w sys.id refK (from = (bodies = a); out = "md.ref"; n = sys.count)
