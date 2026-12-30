@@ -15,12 +15,13 @@
 -- Drawn as spheropolyhedra (the core rounded by DEM's skin, as plato
 -- draws them), or as spheres of a chosen radius (exact: impostors); opaque, or additively
 -- (each body a faint colour added to what is behind it, as plato's
--- additive rendering: the density seen through the crystal).
+-- additive rendering: the density seen through the crystal). Opaque, by
+-- default shaded by ambient occlusion (screen-space: see aoShade).
 --
 --   milang compile --target web shapes3d.mi -o shapes3d.html
 --
 -- Drag to turn the view. Keys: space pause, R restart, A attraction,
--- V view (rounded, spheres), D additive, C colouring.
+-- V view (rounded, spheres), D additive, O ambient occlusion, C colouring.
 {loom; scene; keys; idiomorph; address} = import "../deps.mi"
 mdl = import "../mdlib/mdlib.mi"
 {solids} = import "solids.mi"
@@ -663,7 +664,7 @@ _ballAt s =
   vw = s.view
   n = (x = vw.c0.x * nv.x + vw.c0.y * nv.y + vw.c0.z * nv.z; y = vw.c1.x * nv.x + vw.c1.y * nv.y + vw.c1.z * nv.z; z = vw.c2.x * nv.x + vw.c2.y * nv.y + vw.c2.z * nv.z)
   cl = s.proj * (x = h.x; y = h.y; z = h.z; w = 1.0)
-  (n = n; depth = cl.z / cl.w; miss = h.w < 0.0)
+  (n = n; depth = cl.z / cl.w; miss = h.w < 0.0; hit = h; nv = nv)
 ballLit s =
   b = _ballAt s
   (color = _lamps s.tint b.n; depth = b.depth; discard = b.miss)
@@ -679,6 +680,71 @@ ballSpin v = ballWith _bySpin v
 ballItems = comptime [_ballBy ballPlain ballLit, _ballBy ballPlain ballAdd, _ballBy ballKind ballLit, _ballBy ballKind ballAdd \
   , _ballBy ballTurn ballLit, _ballBy ballTurn ballAdd, _ballBy ballSpeed ballLit, _ballBy ballSpeed ballAdd \
   , _ballBy ballSpin ballLit, _ballBy ballSpin ballAdd]
+-- Ambient occlusion (opaque only): the bodies drawn first into three
+-- textures (ao.col: lit, as on screen; ao.pos: where each pixel's point
+-- is, in the view's frame from the box's centre, w 1 where a body is;
+-- ao.nrm: its normal in the view's frame), then each pixel on screen is
+-- its colour darkened by the share of aoK points about it (in the
+-- hemisphere its normal faces, out to aoR) that are behind what was drawn
+-- there, nearer the eye (and within aoR of the point: farther, the body
+-- in front is not near enough to shade it).
+aoK = 16
+aoR = 1.2
+aoStrength = 0.9
+-- (a point and a normal in the view's frame: the point from the box's
+-- centre, as the view sees it)
+_gOf vw p nv c =
+  o = vw * (x = 0.0; y = 0.0; z = 0.0; w = 1.0)
+  (color = c; color1 = (r = p.x - o.x; g = p.y - o.y; b = p.z - o.z; a = 1.0); color2 = (r = nv.x; g = nv.y; b = nv.z; a = 1.0))
+_gWith vw p nv c dp miss =
+  g = _gOf vw p nv c
+  (color = g.color; color1 = g.color1; color2 = g.color2; depth = dp; discard = miss)
+gMesh s =
+  vw = s.view
+  p = vw * (x = s.pos.x; y = s.pos.y; z = s.pos.z; w = 1.0)
+  nv = vw * (x = s.normal.x; y = s.normal.y; z = s.normal.z; w = 0.0)
+  _gOf vw p nv (litBy s)
+gBall s =
+  b = _ballAt s
+  _gWith s.view b.hit b.nv (_lamps s.tint b.n) b.depth b.miss
+_gBy f = scene.item "" |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded gMesh
+_gBallBy f = scene.item "" |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded gBall
+gItems = comptime [_gBy placedPlain, _gBy placedKind, _gBy placedTurn, _gBy placedSpeed, _gBy placedSpin]
+gBallItems = comptime [_gBallBy ballPlain, _gBallBy ballKind, _gBallBy ballTurn, _gBallBy ballSpeed, _gBallBy ballSpin]
+-- (the pass on screen: a pixel of ao.* at f, in the textures' pixels,
+-- clamped inside them)
+_texel name sz f = shader.load name (shader.toIvec (x = shader.clamp 0.0 (sz.x - 1.0) f.x; y = shader.clamp 0.0 (sz.y - 1.0) f.y))
+aoShade s =
+  sz = shader.texSize "ao.col"
+  at = (x = s.frag.x; y = s.frag.y)
+  c = _texel "ao.col" sz at
+  p = _texel "ao.pos" sz at
+  n = _texel "ao.nrm" sz at
+  o = s.view * (x = 0.0; y = 0.0; z = 0.0; w = 1.0)
+  -- (sample k: a point of a Fibonacci sphere, turned into n's hemisphere,
+  -- nearer the centre the lower k; its pixel; whether it is hidden)
+  hidden k =
+    z = 1.0 - (2.0 * float k + 1.0) / float aoK
+    rr = m.sqrt (m.max 0.0 (1.0 - z * z))
+    ph = 2.3999632 * float k
+    d0 = (x = rr * m.cos ph; y = rr * m.sin ph; z = z)
+    f = if (d0.x * n.x + d0.y * n.y + d0.z * n.z < 0.0) (0.0 - 1.0) 1.0
+    t = float (k + 1) / float aoK
+    l = aoR * (0.15 + 0.85 * t * t) * f
+    q = (x = p.x + d0.x * l; y = p.y + d0.y * l; z = p.z + d0.z * l)
+    cl = s.proj * (x = q.x + o.x; y = q.y + o.y; z = q.z + o.z; w = 1.0)
+    sp = _texel "ao.pos" sz (x = (cl.x / cl.w + 1.0) * 0.5 * sz.x; y = (1.0 - cl.y / cl.w) * 0.5 * sz.y)
+    near = shader.smoothstep 0.0 1.0 (aoR / m.max 0.0001 (m.abs (p.z - sp.z)))
+    if (sp.w > 0.5 && sp.z > q.z + 0.03) near 0.0
+  go k acc = if (k >= aoK) acc (go (k + 1) (acc + hidden k))
+  occ = go 0 0.0 / float aoK
+  k = if (p.w > 0.5) (1.0 - aoStrength * occ) 1.0
+  (r = c.x * k; g = c.y * k; b = c.z * k)
+aoTextures w =
+  _ = scene.texture w "s3" "ao.col" (width = 0; height = 0; format = "rgba8")
+  _ = scene.texture w "s3" "ao.pos" (width = 0; height = 0; format = "rgba16f")
+  _ = scene.texture w "s3" "ao.nrm" (width = 0; height = 0; format = "rgba16f")
+  Nothing
 -- (a square, for the impostors)
 quad = scene.meshOf [0.0 - 1.0, 0.0 - 1.0, 0.0, 1.0, 0.0 - 1.0, 0.0, 0.0 - 1.0, 1.0, 0.0, 1.0, 1.0, 0.0] [] [] [0, 1, 2, 2, 1, 3]
 -- (by colouring, then opaque or additive)
@@ -694,12 +760,19 @@ meshName k mode = if (mode == 0) ("rounded" + toString k) "quad"
 viewOf md =
   cam = (scene.camera [0.0, 0.0, 3.0 * md.box] [0.0, 0.0, 0.0]) <- (ortho = 0.57735 * md.zoom * md.box; near = 0.5 * md.box; far = 6.0 * md.box)
   fr = scene.frame cam (map (\k -> _itemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))
-  if md.additive (fr <- (clear = [0.0, 0.0, 0.0]; blend = "add")) (fr <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg)))
+  bg = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg)
+  if md.additive (fr <- (clear = [0.0, 0.0, 0.0]; blend = "add")) \
+    (if md.ao (scene.frame cam [scene.post aoShade] |> scene.passes [scene.intoAll ["ao.col", "ao.pos", "ao.nrm"] ((scene.frame cam (map (\k -> _gItemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))) <- (clear = concat bg [0.0]))]) \
+      (fr <- (clear = bg)))
 _itemOf md k =
   it = default (error "no colouring") (_l.at (if (md.mode == 1) ballItems bodyItems) (2 * md.color + (if md.additive 1 0)))
   g = md.glow
   r = md.radius
   it <- (mesh = meshName k md.mode; inst = it.inst <- (name = "view" + toString k); color = [g, g, g, 1.0]; scale = [r, r, r])
+_gItemOf md k =
+  it = default (error "no colouring") (_l.at (if (md.mode == 1) gBallItems gItems) md.color)
+  r = md.radius
+  it <- (mesh = meshName k md.mode; inst = it.inst <- (name = "view" + toString k); scale = [r, r, r])
 backgrounds = [[0.04, 0.05, 0.08], [0.93, 0.93, 0.91]]
 backgroundNames = ["dark", "light"]
 _bgCss md = if (md.bg == 1 && not md.additive) "#edede8" "#0a0d14"
@@ -715,7 +788,7 @@ _bgCss md = if (md.bg == 1 && not md.additive) "#edede8" "#0a0d14"
 -- frame, paused; the ensemble; readings)
 comp solid = (solid = solid; scale = 1.0; ratio = 1.0)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT; measRot = startT \
-  ; comps = [comp 1]; ncomp = 1; shs = [_cube]; count = startCount; att = True; model = 0; mode = 0; radius = 1.0; additive = False; glow = 0.12 \
+  ; comps = [comp 1]; ncomp = 1; shs = [_cube]; count = startCount; att = True; model = 0; mode = 0; radius = 1.0; additive = False; ao = True; glow = 0.12 \
   ; color = 0; bg = 0; rot = startRot; zoom = 1.9; drag = Nothing; box = 0.0; steps = steps; paused = False; gamma = gamma \
   ; ens = 0; reverts = 0; restarts = 0; awaiting = False; readFrame = 0; gen = 0; readGen = 0; okFresh = False; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; measU = 0.0; pairsIn = 0.0; missed = 0.0 \
   ; since = 0; every = 2; readSince = 1; missed0 = 0.0; fps = 0.0; fpsHist = []; panel = True \
@@ -819,6 +892,7 @@ _meshes w md k =
   sh = _shOf md k
   _ = scene.mesh w "s3" (meshName k 0) (roundedMesh sh (skinOf md.model))
   _ = scene.mesh w "s3" "quad" quad
+  _ = aoTextures w
   Nothing
 given md =
   sys = sysOf md
@@ -865,8 +939,9 @@ _keyed md msg = if (keys.pressed msg "KeyR") (_reshaped md) \
     (if (keys.pressed msg "KeyA") (_attracted md (not md.att)) \
     (if (keys.pressed msg "KeyV") (md <- (mode = 1 - md.mode)) \
     (if (keys.pressed msg "KeyD") (md <- (additive = not md.additive)) \
+    (if (keys.pressed msg "KeyO") (md <- (ao = not md.ao)) \
     (if (keys.pressed msg "KeyC") (md <- (color = (md.color + 1) % len colorings)) \
-    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md)))))))
+    (if (keys.pressed msg "Space") (md <- (paused = not md.paused)) md))))))))
 _attracted md a = md <- (att = a; since = 1000; every = 2)
 -- (a drag turns the scene as plato's does, as a trackball: about the
 -- axis in the screen's plane across the drag (screen x right, y down,
@@ -893,6 +968,7 @@ _evented md d = d.name ->
   "mode" = loom.pure (md <- (mode = _int d.value md.mode))
   "radius" = loom.pure (md <- (radius = _clampR (_float d.value md.radius)))
   "additive" = loom.pure (md <- (additive = d.value == "true"))
+  "ao" = loom.pure (md <- (ao = d.value == "true"))
   "glow" = loom.pure (md <- (glow = _clampG (m.pow 10.0 (_float d.value (0.0 - 1.0)))))
   "color" = loom.pure (md <- (color = _int d.value md.color))
   "bg" = loom.pure (md <- (bg = _int d.value md.bg))
@@ -978,7 +1054,7 @@ _modelKeys = ["volume", "dem"]
 _bgKeys = ["dark", "light"]
 queryOf md = _l.flatMap (\p -> p) [_q "shape" (keyOf (_shOf md 0).name) "cube", _q "n" (toString md.count) (toString startCount) \
 , _q "model" (default "" (_l.at _modelKeys md.model)) "volume", _q "att" (if md.att "1" "0") "1", _q "view" (default "" (_l.at _modeKeys md.mode)) "rounded" \
-  , if (md.mode == 1) (_q "radius" (_fixed md.radius) (_fixed 1.0)) [], _q "additive" (if md.additive "1" "0") "0" \
+  , if (md.mode == 1) (_q "radius" (_fixed md.radius) (_fixed 1.0)) [], _q "additive" (if md.additive "1" "0") "0", _q "ao" (if md.ao "1" "0") "1" \
   , if md.additive (_q "glow" (_fixed3 md.glow) (_fixed3 0.12)) [], _q "color" (default "" (_l.at _colorKeys md.color)) "plain" \
   , _q "bg" (default "" (_l.at _bgKeys md.bg)) "dark" \
   , if (md.ens == 0) (_q "phi" (_fixed3 md.phi) (_fixed3 phi)) [(key = "ens"; value = "npt"), (key = "P"; value = _fixed3 md.pset)] \
@@ -987,7 +1063,7 @@ _q k v d = if (v == d) [] [(key = k; value = v)]
 _fromAddress md q = if (len q == 0) (loom.pure md) (_reshaped (_addressed md q))
 _addressed md q = (_setComp md (\c -> c <- (solid = _named (map (\s -> keyOf s.name) solids) (_qs q "shape") c.solid))) <- ( \
   count = _qi q "n" md.count 8 8000; att = _flag (_qs q "att") md.att; model = _named _modelKeys (_qs q "model") md.model; mode = _named _modeKeys (_qs q "view") md.mode \
-  ; radius = _clampR (_float (_qs q "radius") md.radius); additive = _flag (_qs q "additive") md.additive; glow = _clampG (_float (_qs q "glow") md.glow) \
+  ; radius = _clampR (_float (_qs q "radius") md.radius); additive = _flag (_qs q "additive") md.additive; ao = _flag (_qs q "ao") md.ao; glow = _clampG (_float (_qs q "glow") md.glow) \
   ; color = _named _colorKeys (_qs q "color") md.color; bg = _named _bgKeys (_qs q "bg") md.bg \
   ; ens = _named ["nvt", "npt"] (_qs q "ens") md.ens; phi = _clampPhi (_float (_qs q "phi") md.phi); pset = _clampP (_float (_qs q "P") md.pset) \
   ; temp = _clampT (_float (_qs q "T") md.temp); steps = 2 * (_qi q "steps" md.steps 2 64 / 2); gamma = m.max (m.min (_float (_qs q "gamma") md.gamma) 10.0) 0.0)
@@ -1060,6 +1136,7 @@ _panel md =
       + "<input type=\"range\" id=\"radius\" data-on-change=\"radius\" min=\"0.2\" max=\"3\" step=\"0.05\" value=\"" + toString md.radius + "\">") "") \
   + "<div style=\"margin-top:6px\"><label><input type=\"checkbox\" id=\"additive\" data-on-change=\"additive\"" + (if md.additive " checked" "") \
   + "> additive (the density, seen through)</label></div>" \
+  + (if md.additive "" ("<div><label><input type=\"checkbox\" id=\"ao\" data-on-change=\"ao\"" + (if md.ao " checked" "") + "> ambient occlusion</label></div>")) \
   + (if md.additive ("<div class=\"row\"><span>glow</span><span class=\"num\">" + _fixed3 md.glow + "</span></div>" \
       + "<input type=\"range\" id=\"glow\" data-on-input=\"glow\" min=\"-2.3\" max=\"0\" step=\"0.01\" value=\"" + toString (_log10 md.glow) + "\">") "") \
   + "<div class=\"row\" style=\"margin-top:6px\"><span>zoom</span></div><input type=\"range\" id=\"zoom\" data-on-input=\"zoom\" min=\"0.3\" max=\"4\" step=\"0.05\" value=\"" + toString md.zoom + "\">" \
@@ -1092,7 +1169,7 @@ _panel md =
   + "<span>lists every</span><span class=\"num\">" + toString md.every + " steps</span>" \
   + (if (md.missed > 0.0) ("<span>missed</span><span class=\"num\">" + toString (round md.missed) + "</span>") "") + "</div>" \
   + _timesShown md \
-  + "<div class=\"keys\">drag: turn &middot; keys: space pause &middot; R restart &middot; A attraction &middot; V view &middot; D additive &middot; C colour &middot; up / down (W / X) temperature</div></div>"
+  + "<div class=\"keys\">drag: turn &middot; keys: space pause &middot; R restart &middot; A attraction &middot; V view &middot; D additive &middot; O occlusion &middot; C colour &middot; up / down (W / X) temperature</div></div>"
 _timesShown md = if (not md.timed) "<div class=\"keys\">(no GPU timestamps here)</div>" \
   (if (len md.times == 0) "" ("<h2>GPU ms a frame</h2><div class=\"stats\">" \
     + join "" (map (\t -> "<span>" + t.label + "</span><span class=\"num\">" + _fixed3 t.perFrame + "</span>") md.times) \
