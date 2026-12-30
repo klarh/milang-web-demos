@@ -47,13 +47,13 @@ _framed st = st.sys ->
   Nothing = st <- (skip = True)
   Just {val = s} = _run st s
 _run st s =
-  fx = if st.fresh (md.setup s (paramsOf s) (kindsOf s)) []
+  fx = if st.fresh (Cons (md.define s "lj" ljK) (md.setup s (paramsOf s) (kindsOf s))) []
   pairs = s.steps / 2
   -- (pairs of steps, a to b and back; the neighbours as often as needed,
   -- or every s.every if it is set)
   every = if (s.every > 0) s.every st.every
   since0 = if st.fresh 0 st.since
-  sc = md.scheduled s ljK (\r -> r) every since0 pairs
+  sc = md.scheduled s "lj" (\r -> r) every since0 pairs
   rd = st.frames % 20 == 19
   reads = if rd [\w -> _read w s] []
   st <- (fresh = False; done = st.done + 2 * pairs; frames = st.frames + 1; since = sc.since; every = every \

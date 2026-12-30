@@ -642,15 +642,16 @@ shaped md w =
   Nothing
 restart md =
   sys = sysOf md
-  Cons (shaped md) (Cons (_shpGiven md sys) (mdl.setup sys (paramsOf md sys) (kindsOf md)))
+  Cons (shaped md) (Cons (_shpGiven md sys) (concat (_termsDefined sys) (mdl.setup sys (paramsOf md sys) (kindsOf md))))
+-- (each model's terms' kernel, defined as terms0, terms1: run by name)
+_termsDefined sys = map (\k -> mdl.define sys ("terms" + toString k) (default (error "no model") (_l.at termKs k))) (range 0 (len termKs))
 -- (the model's buffers, for its terms' kernel)
 _ins r = r <- (verts = "verts"; sp = "sp")
 -- (a frame's steps, in pairs (a to b and back, so the bodies end in
 -- md.a), the neighbours found as often as they need; and since then)
 stepped md =
   sys = sysOf md
-  tk = default (error "no model") (_l.at termKs md.model)
-  mdl.scheduled sys tk _ins md.every md.since (_pairs md)
+  mdl.scheduled sys ("terms" + toString md.model) _ins md.every md.since (_pairs md)
 _pairs md = if md.paused 0 (md.steps / 2)
 viewed md w =
   _ = map (\k -> _viewedKind w md k) (filter (\k -> _nOf md k > 0) (_active md))
