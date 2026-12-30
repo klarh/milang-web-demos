@@ -13,7 +13,7 @@
 -- moment of inertia that density's.
 --
 -- Drawn as spheropolyhedra (the core rounded by DEM's skin, as plato
--- draws them), or as spheres of a chosen radius; opaque, or additively
+-- draws them), or as spheres of a chosen radius (exact: impostors); opaque, or additively
 -- (each body a faint colour added to what is behind it, as plato's
 -- additive rendering: the density seen through the crystal).
 --
@@ -625,11 +625,11 @@ _bySpin bd =
 -- default directional lights (each along its direction, as bright as it is
 -- long), fixed to the viewer as the camera is, no specular; additive: the
 -- tint, times the item's colour (its strength), unlit)
-litBy s =
-  n = s.normal
+litBy s = _lamps s.tint s.normal
+_lamps tint n =
   lamp lx ly lz = m.max 0.0 (0.0 - (n.x * lx + n.y * ly + n.z * lz))
   k = 0.25 + lamp 0.4 (0.0 - 0.4) (0.0 - 0.4) + lamp (0.0 - 0.25) (0.0 - 0.0625) (0.0 - 0.25) + lamp 0.0 0.125 (0.0 - 0.125)
-  (r = s.tint.x * k; g = s.tint.y * k; b = s.tint.z * k)
+  (r = tint.x * k; g = tint.y * k; b = tint.z * k)
 addBy s = (r = s.tint.x * s.color.r; g = s.tint.y * s.color.g; b = s.tint.z * s.color.b; a = 1.0)
 placedPlain v = placedWith _plain v
 placedKind v = placedWith _byKind v
@@ -637,11 +637,55 @@ placedTurn v = placedWith _byTurn v
 placedSpeed v = placedWith _bySpeed v
 placedSpin v = placedWith _bySpin v
 _bodiesBy f p = scene.item "" |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded p
+-- Spheres are drawn exactly, as impostors: a square a body, facing the
+-- camera, its pixels the sphere's (the view ray's first hit, its normal
+-- and its depth), the rest discarded. The radius is the item's scale.
+-- (vertex: the square's corner, v.pos x y in -1 to 1, about the centre in
+-- view space: the camera is orthographic, so the square just holds the
+-- sphere's outline)
+ballWith tint v =
+  bd = v.inst
+  r = v.model.c0.x
+  c = v.view * (x = bd.pos.x; y = bd.pos.y; z = bd.pos.z; w = 1.0)
+  corner = (x = c.x + v.pos.x * r; y = c.y + v.pos.y * r; z = c.z; w = 1.0)
+  (clip = v.proj * corner; ctr = (x = c.x; y = c.y; z = c.z); at = (x = v.pos.x; y = v.pos.y); rad = r; tint = tint bd)
+-- (fragment: where the view ray through the pixel (along -z) first meets
+-- the sphere, in view space; w below 0 if it misses)
+_hit s =
+  r = s.rad
+  d2 = s.at.x * s.at.x + s.at.y * s.at.y
+  (x = s.ctr.x + s.at.x * r; y = s.ctr.y + s.at.y * r; z = s.ctr.z + r * m.sqrt (m.max 0.0 (1.0 - d2)); w = 1.0 - d2)
+-- (the hit's normal, back in the scene's frame (the view's turn undone),
+-- and its depth)
+_ballAt s =
+  h = _hit s
+  nv = (x = (h.x - s.ctr.x) / s.rad; y = (h.y - s.ctr.y) / s.rad; z = (h.z - s.ctr.z) / s.rad)
+  vw = s.view
+  n = (x = vw.c0.x * nv.x + vw.c0.y * nv.y + vw.c0.z * nv.z; y = vw.c1.x * nv.x + vw.c1.y * nv.y + vw.c1.z * nv.z; z = vw.c2.x * nv.x + vw.c2.y * nv.y + vw.c2.z * nv.z)
+  cl = s.proj * (x = h.x; y = h.y; z = h.z; w = 1.0)
+  (n = n; depth = cl.z / cl.w; miss = h.w < 0.0)
+ballLit s =
+  b = _ballAt s
+  (color = _lamps s.tint b.n; depth = b.depth; discard = b.miss)
+ballAdd s =
+  b = _ballAt s
+  (color = (r = s.tint.x * s.color.r; g = s.tint.y * s.color.g; b = s.tint.z * s.color.b; a = 1.0); depth = b.depth; discard = b.miss)
+_ballBy f p = scene.item "" |> scene.instances "view" drawn |> scene.vertex f |> scene.shaded p
+ballPlain v = ballWith _plain v
+ballKind v = ballWith _byKind v
+ballTurn v = ballWith _byTurn v
+ballSpeed v = ballWith _bySpeed v
+ballSpin v = ballWith _bySpin v
+ballItems = comptime [_ballBy ballPlain ballLit, _ballBy ballPlain ballAdd, _ballBy ballKind ballLit, _ballBy ballKind ballAdd \
+  , _ballBy ballTurn ballLit, _ballBy ballTurn ballAdd, _ballBy ballSpeed ballLit, _ballBy ballSpeed ballAdd \
+  , _ballBy ballSpin ballLit, _ballBy ballSpin ballAdd]
+-- (a square, for the impostors)
+quad = scene.meshOf [0.0 - 1.0, 0.0 - 1.0, 0.0, 1.0, 0.0 - 1.0, 0.0, 0.0 - 1.0, 1.0, 0.0, 1.0, 1.0, 0.0] [] [] [0, 1, 2, 2, 1, 3]
 -- (by colouring, then opaque or additive)
 bodyItems = comptime [_bodiesBy placedPlain litBy, _bodiesBy placedPlain addBy, _bodiesBy placedKind litBy, _bodiesBy placedKind addBy \
   , _bodiesBy placedTurn litBy, _bodiesBy placedTurn addBy, _bodiesBy placedSpeed litBy, _bodiesBy placedSpeed addBy \
   , _bodiesBy placedSpin litBy, _bodiesBy placedSpin addBy]
-meshName k mode = (if (mode == 0) "rounded" "ball") + toString k
+meshName k mode = if (mode == 0) ("rounded" + toString k) "quad"
 -- (the camera fixed, looking down -z at the box's centre (the scene's
 -- origin: the view kernel turns the bodies about it), orthographic: the
 -- view's half-height zoom times the box's (as 60 degrees showed the centre
@@ -652,9 +696,10 @@ viewOf md =
   fr = scene.frame cam (map (\k -> _itemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))
   if md.additive (fr <- (clear = [0.0, 0.0, 0.0]; blend = "add")) (fr <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg)))
 _itemOf md k =
-  it = default (error "no colouring") (_l.at bodyItems (2 * md.color + (if md.additive 1 0)))
+  it = default (error "no colouring") (_l.at (if (md.mode == 1) ballItems bodyItems) (2 * md.color + (if md.additive 1 0)))
   g = md.glow
-  it <- (mesh = meshName k md.mode; inst = it.inst <- (name = "view" + toString k); color = [g, g, g, 1.0])
+  r = md.radius
+  it <- (mesh = meshName k md.mode; inst = it.inst <- (name = "view" + toString k); color = [g, g, g, 1.0]; scale = [r, r, r])
 backgrounds = [[0.04, 0.05, 0.08], [0.93, 0.93, 0.91]]
 backgroundNames = ["dark", "light"]
 _bgCss md = if (md.bg == 1 && not md.additive) "#edede8" "#0a0d14"
@@ -773,7 +818,7 @@ _centreRad ps =
 _meshes w md k =
   sh = _shOf md k
   _ = scene.mesh w "s3" (meshName k 0) (roundedMesh sh (skinOf md.model))
-  _ = scene.mesh w "s3" (meshName k 1) (scene.sphere md.radius 20 14)
+  _ = scene.mesh w "s3" "quad" quad
   Nothing
 given md =
   sys = sysOf md
@@ -801,10 +846,6 @@ readState w =
   Nothing
 askTimes w =
   _ = scene.timing w "s3" "t"
-  Nothing
--- (the spheres' mesh made anew, at a radius)
-reballed md w =
-  _ = map (\k -> scene.mesh w "s3" (meshName k 1) (scene.sphere md.radius 20 14)) (_active md)
   Nothing
 
 update md msg = _synced msg.kind (_update md msg)
@@ -850,7 +891,7 @@ _evented md d = d.name ->
   "att" = loom.pure (_attracted md (d.value == "true"))
   "model" = _reshaped (md <- (model = _int d.value md.model))
   "mode" = loom.pure (md <- (mode = _int d.value md.mode))
-  "radius" = _reballed (md <- (radius = _clampR (_float d.value md.radius)))
+  "radius" = loom.pure (md <- (radius = _clampR (_float d.value md.radius)))
   "additive" = loom.pure (md <- (additive = d.value == "true"))
   "glow" = loom.pure (md <- (glow = _clampG (m.pow 10.0 (_float d.value (0.0 - 1.0)))))
   "color" = loom.pure (md <- (color = _int d.value md.color))
@@ -866,7 +907,6 @@ _evented md d = d.name ->
   "phi" = loom.pure (md <- (phi = _clampPhi (_float d.value md.phi)))
   "pset" = loom.pure (md <- (pset = _clampP (m.pow 10.0 (_float d.value 0.0))))
   _ = loom.pure md
-_reballed md = loom.withEffects md (if (md.backend == "webgpu") [reballed md] [])
 _setComp md f = md <- (comps = map (\k -> if (k == 0) (f (_comp md k)) (_comp md k)) (range 0 (len md.comps)))
 _clampPhi f = m.max (m.min f 0.74) 0.01
 _clampP p = m.max (m.min p 30.0) 0.01
