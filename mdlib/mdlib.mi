@@ -166,6 +166,16 @@ pairSum q b =
   pr = b.params 0
   go e f t = if (e >= pr.nterm) (f = f; t = t) (go (e + 1) (add4 f (b.terms (q * pr.nterm + e)).f) (add4 t (b.terms (q * pr.nterm + e)).t))
   if (b.nbr q < 0) (f = zero4; t = zero4) (go 0 zero4 zero4)
+-- (as pairSum, for a halved system: only the slots whose pair it does,
+-- its neighbour of the higher index)
+pairSumHalf q b =
+  pr = b.params 0
+  go e f t = if (e >= pr.nterm) (f = f; t = t) (go (e + 1) (add4 f (b.terms (q * pr.nterm + e)).f) (add4 t (b.terms (q * pr.nterm + e)).t))
+  if (b.nbr q <= q / pr.kMax) (f = zero4; t = zero4) (go 0 zero4 zero4)
+-- (the same, slot q's terms summed by a workgroup, for many terms a pair)
+_termOf q e b = (f = (b.terms (q * (b.params 0).nterm + e)).f; t = (b.terms (q * (b.params 0).nterm + e)).t)
+_termsIn q b = if (b.nbr q <= q / (b.params 0).kMax) 0 (b.params 0).nterm
+_added x y = (f = add4 x.f y.f; t = add4 x.t y.t)
 _switched pr d r2 bound e =
   r = m.sqrt r2
   wd = pr.width
@@ -434,24 +444,26 @@ reseeded t b =
 
 _pin = [_f "params" params]
 _pst = [_f "params" params, _f "state" state]
-spawnK = scene.labelled "start" (scene.kernel [_f "params" params, _f "kinds" kind] spawn)
-startStateK = scene.labelled "start" (scene.kernel _pin startState)
-moveK = scene.labelled "move" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32, _f "rev" shader.i32, _f "pairs" term]) move)
-pairSumK = scene.labelled "move" (scene.kernel [_f "params" params, _f "nbr" shader.i32, _f "terms" term] pairSum)
-revK = scene.labelled "neighbours" (scene.kernel [_f "params" params, _f "mode" size, _f "nbr" shader.i32] revOf)
-reduce0K = scene.labelled "sums" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "ref" _v4]) reduce0)
-reduceNK = scene.labelled "sums" (scene.kernel [_f "size" size, _f "part" red] reduceN)
-stateK = scene.labelled "sums" (scene.kernel (concat _pst [_f "part" red]) nextState)
-keyK = scene.labelled "cells" (scene.kernel (concat _pst [_f "bodies" body]) keyOf)
-sortK = scene.labelled "cells" (scene.kernel [_f "pass" pass, _f "keys" key] sorted)
-startK = scene.labelled "cells" (scene.kernel (concat _pst [_f "keys" key]) startOf)
-nbrK = scene.labelled "neighbours" (scene.kernel (concat _pst [_f "bodies" body, _f "keys" key, _f "start" shader.i32]) neighbour)
-refK = scene.labelled "neighbours" (scene.kernel [_f "bodies" body] refOf)
-jumpBodyK = scene.labelled "start" (scene.kernel [_f "params" params, _f "bodies" body] jumpBody)
-jumpStateK = scene.labelled "start" (scene.kernel _pst jumpState)
-copyBodyK = scene.labelled "start" (scene.kernel [_f "bodies" body] copyBody)
-copyStateK = scene.labelled "start" (scene.kernel [_f "state" state] copyState)
-reseededK = scene.labelled "start" (scene.kernel [_f "state" state] reseeded)
+spawnK = comptime (scene.labelled "start" (scene.kernel [_f "params" params, _f "kinds" kind] spawn))
+startStateK = comptime (scene.labelled "start" (scene.kernel _pin startState))
+moveK = comptime (scene.labelled "move" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32, _f "rev" shader.i32, _f "pairs" term]) move))
+pairSumK = comptime (scene.labelled "move" (scene.kernel [_f "params" params, _f "nbr" shader.i32, _f "terms" term] pairSum))
+pairSumHalfK = comptime (scene.labelled "move" (scene.kernel [_f "params" params, _f "nbr" shader.i32, _f "terms" term] pairSumHalf))
+pairSumRK = comptime (scene.labelled "move" (scene.reduce [_f "params" params, _f "nbr" shader.i32, _f "terms" term] _termsIn _termOf _added))
+revK = comptime (scene.labelled "neighbours" (scene.kernel [_f "params" params, _f "mode" size, _f "nbr" shader.i32] revOf))
+reduce0K = comptime (scene.labelled "sums" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "ref" _v4]) reduce0))
+reduceNK = comptime (scene.labelled "sums" (scene.kernel [_f "size" size, _f "part" red] reduceN))
+stateK = comptime (scene.labelled "sums" (scene.kernel (concat _pst [_f "part" red]) nextState))
+keyK = comptime (scene.labelled "cells" (scene.kernel (concat _pst [_f "bodies" body]) keyOf))
+sortK = comptime (scene.labelled "cells" (scene.kernel [_f "pass" pass, _f "keys" key] sorted))
+startK = comptime (scene.labelled "cells" (scene.kernel (concat _pst [_f "keys" key]) startOf))
+nbrK = comptime (scene.labelled "neighbours" (scene.kernel (concat _pst [_f "bodies" body, _f "keys" key, _f "start" shader.i32]) neighbour))
+refK = comptime (scene.labelled "neighbours" (scene.kernel [_f "bodies" body] refOf))
+jumpBodyK = comptime (scene.labelled "start" (scene.kernel [_f "params" params, _f "bodies" body] jumpBody))
+jumpStateK = comptime (scene.labelled "start" (scene.kernel _pst jumpState))
+copyBodyK = comptime (scene.labelled "start" (scene.kernel [_f "bodies" body] copyBody))
+copyStateK = comptime (scene.labelled "start" (scene.kernel [_f "state" state] copyState))
+reseededK = comptime (scene.labelled "start" (scene.kernel [_f "state" state] reseeded))
 -- | The buffers a terms' kernel reads: a model's kernel is made in this
 -- file (see Models), with its functions
 termIns = [_f "params" params, _f "state" state, _f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32]
@@ -468,6 +480,8 @@ plan s =
   s <- (pow = pw; passes = _passes pw; nc = ncMax; cells = cells; sums = _sums s.count; half = False)
 -- | A system planned (plan) whose pairs are each done once, by the body of
 -- the lower index: its model's kernel made with termHalf
+-- (a halved system's pairs are summed by workgroups from reduceFrom terms a pair)
+reduceFrom = 64
 halved sys = sys <- (half = True)
 _pow2 n p = if (p >= n) p (_pow2 n (2 * p))
 _fit len0 r k = if (float (k + 1) * r > len0) k (_fit len0 r (k + 1))
@@ -541,7 +555,7 @@ step sys tk ins a s b t = \w -> _step w sys tk ins a s b t
 _step w sys tk ins a s b t =
   from = (params = "md.params"; state = s)
   _ = scene.run w sys.id tk (from = ins (from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr")); out = "md.terms"; n = sys.count * sys.kMax * sys.nterm)
-  _ = scene.run w sys.id pairSumK (from = (params = "md.params"; nbr = "md.nbr"; terms = "md.terms"); out = "md.pairs"; n = sys.count * sys.kMax)
+  _ = scene.run w sys.id (if sys.half (if (sys.nterm >= reduceFrom) pairSumRK pairSumHalfK) pairSumK) (from = (params = "md.params"; nbr = "md.nbr"; terms = "md.terms"); out = "md.pairs"; n = sys.count * sys.kMax)
   _ = scene.run w sys.id moveK (from = from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr"; rev = "md.rev"; pairs = "md.pairs"); out = b; n = sys.count)
   _ = scene.run w sys.id reduce0K (from = from <- (bodies = b; kinds = "md.kinds"; ref = "md.ref"); out = "md.r0"; n = default 1 (_l.at sys.sums 0))
   _ = map (\k -> scene.run w sys.id reduceNK (from = (size = "md.size" + toString k; part = "md.r" + toString (k - 1)); out = "md.r" + toString k; n = default 1 (_l.at sys.sums k))) (range 1 (len sys.sums))
@@ -561,7 +575,7 @@ lj b pr me o d c =
   fr = 24.0 * s6 * (2.0 * s6 - 1.0) / r2
   (f = sc3 d (0.0 - fr); t = zero3; u = 4.0 * (s6 * s6 - s6) - 4.0 * (sc * sc - sc))
 ljTerms t b = termOf lj t b
-ljK = scene.labelled "terms" (scene.kernel termIns ljTerms)
+ljK = comptime (scene.labelled "terms" (scene.kernel termIns ljTerms))
 
 -- | Whether a state read back is whole: its numbers numbers, and finite.
 -- A system that blew up (bodies squeezed so hard the forces outran the

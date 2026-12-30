@@ -428,9 +428,9 @@ viewOfBody i0 b =
 -- (named, so the kernels are compiled with the program)
 demTerms t b = mdl.termOf demModel t b
 volTerms t b = mdl.termHalf volModel t b
-termK = scene.labelled "terms" (scene.kernel termIns demTerms)
-termKV = scene.labelled "terms" (scene.kernel termIns volTerms)
-viewK = scene.labelled "view" (scene.kernel drawIns viewOfBody)
+termK = comptime (scene.labelled "terms" (scene.kernel termIns demTerms))
+termKV = comptime (scene.labelled "terms" (scene.kernel termIns volTerms))
+viewK = comptime (scene.labelled "view" (scene.kernel drawIns viewOfBody))
 
 -- ── The shapes, on the CPU ──────────────────────────────────────
 

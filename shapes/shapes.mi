@@ -432,8 +432,8 @@ _closer b pr st me i s sl best =
 -- (named, so the kernels are compiled with the program, not when it runs)
 areaTerms t b = mdl.termOf areaModel t b
 demTerms t b = mdl.termOf demModel t b
-termKs = [scene.labelled "terms" (scene.kernel termIns areaTerms), scene.labelled "terms" (scene.kernel termIns demTerms)]
-viewK = scene.labelled "view" (scene.kernel drawIns viewOfBody)
+termKs = comptime [scene.labelled "terms" (scene.kernel termIns areaTerms), scene.labelled "terms" (scene.kernel termIns demTerms)]
+viewK = comptime (scene.labelled "view" (scene.kernel drawIns viewOfBody))
 
 -- ── Drawing ─────────────────────────────────────────────────────
 
