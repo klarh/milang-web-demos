@@ -73,7 +73,9 @@ imin a b = if (a < b) a b
 -- 0 to 1); oil (0 to 100), seconds in the dark, held keys, the pointer
 fresh level seed = (phase = "play"; level = level; seed = seed; maze = makeMaze level seed; cx = 0; cy = 0; fx = 0; fy = 0 \
   ; t = 1.0; oil = 100.0; dark = 0.0; timer = 0.0)
-init = (game = fresh 1 1 <- (phase = "title"); held = keys.empty; ptr = (down = False; x = 0.0; y = 0.0); time = 0.0)
+-- (the first maze is carved when the page starts: runtime keeps the
+-- compiler from carving it and writing it into the page, 170 KB)
+init = (game = fresh 1 (runtime 1) <- (phase = "title"); held = keys.empty; ptr = (down = False; x = 0.0; y = 0.0); time = 0.0)
 
 update model msg = msg.kind ->
   "frame" = loom.withEffects (tick model (_clamp 0.0 0.05 msg.data.dt)) [canvas.drawing "lantern" (scene (tick model (_clamp 0.0 0.05 msg.data.dt)))]
