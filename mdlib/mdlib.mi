@@ -144,11 +144,10 @@ termOf model t b =
   bound = (b.kinds me.kind).geo.x + (b.kinds o.kind).geo.x + pr.reach
   near = j >= 0 && r2 < bound * bound
   if near (_switched pr d r2 bound (model b pr me o d c)) (f = zero4; t = zero4)
--- | As termOf, the model also given the bodies' indices: model b pr i j
--- me o d c (for a model whose pair is computed one way, by the body of
--- the lower index, say: the indices are fixed, as the bodies are never
--- reordered)
-termOfIJ model t b =
+-- | As termOf, for a system made halved (see halved): the pair done once,
+-- by the body of the lower index (the other's from it, in move), and the
+-- model given the indices too: model b pr i j me o d c (i < j)
+termHalf model t b =
   pr = b.params 0
   st = b.state 0
   q = t / pr.nterm
@@ -160,8 +159,13 @@ termOfIJ model t b =
   d = nearest st.box (xyz o.pos - xyz me.pos)
   r2 = dot3 d d
   bound = (b.kinds me.kind).geo.x + (b.kinds o.kind).geo.x + pr.reach
-  near = j >= 0 && r2 < bound * bound
+  near = j > i && r2 < bound * bound
   if near (_switched pr d r2 bound (model b pr i j me o d c)) (f = zero4; t = zero4)
+-- (slot q's terms summed: its pair's force and torque on the body)
+pairSum q b =
+  pr = b.params 0
+  go e f t = if (e >= pr.nterm) (f = f; t = t) (go (e + 1) (add4 f (b.terms (q * pr.nterm + e)).f) (add4 t (b.terms (q * pr.nterm + e)).t))
+  if (b.nbr q < 0) (f = zero4; t = zero4) (go 0 zero4 zero4)
 _switched pr d r2 bound e =
   r = m.sqrt r2
   wd = pr.width
@@ -211,9 +215,12 @@ move i b =
   bx = st.box * st.scale
   (pos = v4 (wrapped bx (sc3 x2 st.scale)) 0.0; vel = v4 (sc3 v1 st.vscale) 0.0; q = qn; p = sc4 r2.p kn \
   ; aux = (x = sum.t.w; y = sum.f.w; z = sum.n; w = 0.0); kind = me.kind)
--- (slot s's pair: its terms added to f and t, if within reach; n counts
--- the pairs within reach. Loops are local: the buffers b cannot be a
--- loop's variable)
+-- (slot s's pair: its sum added to f and t, if within reach; n counts
+-- the pairs within reach. A halved pair whose other body has the lower
+-- index is that body's: the opposite force, and the torque keeping the
+-- pair's angular momentum, -t - d x f (rev, the slot that body has me in;
+-- -1 if not halved). Loops are local: the buffers b cannot be a loop's
+-- variable)
 _slot b pr st me i s bound0 f t n =
   q = i * pr.kMax + s
   j = b.nbr q
@@ -221,9 +228,12 @@ _slot b pr st me i s bound0 f t n =
   d = nearest st.box (xyz o.pos - xyz me.pos)
   bound = bound0 + (b.kinds o.kind).geo.x
   near = j >= 0 && dot3 d d < bound * bound
-  go e f t = if (e >= pr.nterm) (f = f; t = t) (go (e + 1) (add4 f (b.terms (q * pr.nterm + e)).f) (add4 t (b.terms (q * pr.nterm + e)).t))
-  r = if near (go 0 f t) (f = f; t = t)
-  (f = r.f; t = r.t; n = if near (n + 1.0) n)
+  rv = b.rev q
+  theirs = rv >= 0 && j < i
+  p = b.pairs (if theirs (j * pr.kMax + rv) q)
+  pf = if theirs (v4 (sc3 (xyz p.f) (0.0 - 1.0)) p.f.w) p.f
+  pt = if theirs (v4 (sc3 (xyz p.t) (0.0 - 1.0) - cross3 d (xyz p.f)) p.t.w) p.t
+  (f = if near (add4 f pf) f; t = if near (add4 t pt) t; n = if near (n + 1.0) n)
 -- (a torque's components about axes with no moment left out)
 _kept mi t = v3 (if (mi.x > 0.0) t.x 0.0) (if (mi.y > 0.0) t.y 0.0) (if (mi.z > 0.0) t.z 0.0)
 -- (L_k's Ornstein-Uhlenbeck step: exact; 0 about an axis with no moment)
@@ -354,6 +364,14 @@ _around pr n cx cy cz span lo o = _wrapI (cx + lo + o % span) n + n * (_wrapI (c
   + (if (pr.dim == 3) (n * _wrapI (cz + lo + o / (span * span)) n) 0))
 -- (where each body was when its neighbours were found)
 refOf i b = (b.bodies i).pos
+-- (slot t's neighbour's slot holding the slot's body, if the system is
+-- halved (mode's n 1), and there is one; else -1)
+revOf t b =
+  pr = b.params 0
+  i = t / pr.kMax
+  j = b.nbr t
+  go s = if (s >= pr.kMax) (0 - 1) (if (b.nbr (j * pr.kMax + s) == i) s (go (s + 1)))
+  if ((b.mode 0).n == 1 && j >= 0) (go 0) (0 - 1)
 
 -- ── At the start ────────────────────────────────────────────────
 
@@ -412,7 +430,9 @@ _pin = [_f "params" params]
 _pst = [_f "params" params, _f "state" state]
 spawnK = scene.labelled "start" (scene.kernel [_f "params" params, _f "kinds" kind] spawn)
 startStateK = scene.labelled "start" (scene.kernel _pin startState)
-moveK = scene.labelled "move" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32, _f "terms" term]) move)
+moveK = scene.labelled "move" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32, _f "rev" shader.i32, _f "pairs" term]) move)
+pairSumK = scene.labelled "move" (scene.kernel [_f "params" params, _f "nbr" shader.i32, _f "terms" term] pairSum)
+revK = scene.labelled "neighbours" (scene.kernel [_f "params" params, _f "mode" size, _f "nbr" shader.i32] revOf)
 reduce0K = scene.labelled "sums" (scene.kernel (concat _pst [_f "bodies" body, _f "kinds" kind, _f "ref" _v4]) reduce0)
 reduceNK = scene.labelled "sums" (scene.kernel [_f "size" size, _f "part" red] reduceN)
 stateK = scene.labelled "sums" (scene.kernel (concat _pst [_f "part" red]) nextState)
@@ -438,7 +458,10 @@ plan s =
   pw = _pow2 s.count 1
   ncMax = m.max 1 (_fit (s.start * 1.5) s.rlist 0)
   cells = if (s.dim == 3) (ncMax * ncMax * ncMax) (ncMax * ncMax)
-  s <- (pow = pw; passes = _passes pw; nc = ncMax; cells = cells; sums = _sums s.count)
+  s <- (pow = pw; passes = _passes pw; nc = ncMax; cells = cells; sums = _sums s.count; half = False)
+-- | A system planned (plan) whose pairs are each done once, by the body of
+-- the lower index: its model's kernel made with termHalf
+halved sys = sys <- (half = True)
 _pow2 n p = if (p >= n) p (_pow2 n (2 * p))
 _fit len0 r k = if (float (k + 1) * r > len0) k (_fit len0 r (k + 1))
 _passes pw = _l.flatMap (\kk -> map (\jj -> (kk = kk; jj = jj)) (_halves (kk / 2))) (_doubles 2 pw)
@@ -454,6 +477,7 @@ setup sys pr kinds = Cons (\w -> _setup w sys pr kinds) (rebuild sys "md.a" "md.
 _setup w sys pr kinds =
   _ = scene.buffer w sys.id "md.params" params [pr]
   _ = scene.buffer w sys.id "md.kinds" kind kinds
+  _ = scene.buffer w sys.id "md.mode" size [(n = if sys.half 1 0; pad = 0)]
   _ = map (\k -> scene.buffer w sys.id ("md.pass" + toString k) pass [default (kk = 2; jj = 1) (_l.at sys.passes k)]) (range 0 (len sys.passes))
   _ = map (\k -> scene.buffer w sys.id ("md.size" + toString k) size [(n = _sizeIn sys k; pad = 0)]) (range 0 (len sys.sums))
   _ = scene.run w sys.id spawnK (from = (params = "md.params"; kinds = "md.kinds"); out = "md.a"; n = sys.count)
@@ -476,6 +500,7 @@ _rebuild w sys a s =
   _ = scene.run w sys.id startK (from = from <- (keys = keys); out = "md.start"; n = sys.cells + 2)
   _ = scene.run w sys.id nbrK (from = from <- (bodies = a; keys = keys; start = "md.start"); out = "md.nbr"; n = sys.count * sys.kMax)
   _ = scene.run w sys.id refK (from = (bodies = a); out = "md.ref"; n = sys.count)
+  _ = scene.run w sys.id revK (from = (params = "md.params"; mode = "md.mode"; nbr = "md.nbr"); out = "md.rev"; n = sys.count * sys.kMax)
   Nothing
 -- | Effects that scale the bodies in "md.a" and the box in "md.s" by the
 -- parameters' jump (given first), and find the neighbours anew
@@ -493,7 +518,8 @@ step sys tk ins a s b t = \w -> _step w sys tk ins a s b t
 _step w sys tk ins a s b t =
   from = (params = "md.params"; state = s)
   _ = scene.run w sys.id tk (from = ins (from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr")); out = "md.terms"; n = sys.count * sys.kMax * sys.nterm)
-  _ = scene.run w sys.id moveK (from = from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr"; terms = "md.terms"); out = b; n = sys.count)
+  _ = scene.run w sys.id pairSumK (from = (params = "md.params"; nbr = "md.nbr"; terms = "md.terms"); out = "md.pairs"; n = sys.count * sys.kMax)
+  _ = scene.run w sys.id moveK (from = from <- (bodies = a; kinds = "md.kinds"; nbr = "md.nbr"; rev = "md.rev"; pairs = "md.pairs"); out = b; n = sys.count)
   _ = scene.run w sys.id reduce0K (from = from <- (bodies = b; kinds = "md.kinds"; ref = "md.ref"); out = "md.r0"; n = default 1 (_l.at sys.sums 0))
   _ = map (\k -> scene.run w sys.id reduceNK (from = (size = "md.size" + toString k; part = "md.r" + toString (k - 1)); out = "md.r" + toString k; n = default 1 (_l.at sys.sums k))) (range 1 (len sys.sums))
   _ = scene.run w sys.id stateK (from = from <- (part = "md.r" + toString (m.max 0 (len sys.sums - 1))); out = t; n = 1)

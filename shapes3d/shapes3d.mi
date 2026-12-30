@@ -363,29 +363,22 @@ _edgeNode cf h ed d c0 c1 mid half q acc =
   ps = if (big >= cf.rc) 0.0 fp.y
   (x = acc.x + wt * (fp.x - c0); y = acc.y + wt * (ps - c1); z = acc.z + wq * ps; w = 0.0)
 
--- term c of the pair of bodies i (me) and j (o, its centre at me's + d):
--- face c / nfMax of the outer body's (the lower index's) against face c %
--- nfMax of the inner's (a term a face pair: the kernel loops over the
--- outer face's points and the inner face's edges, and no more)
+-- term c of the pair of bodies i (me) and j (o, its centre at me's + d),
+-- i < j (the pair done once, by me: see mdlib's termHalf): face c / nfMax
+-- of me's against face c % nfMax of o's (a term a face pair: the kernel
+-- loops over me's face's points and o's face's edges, and no more); the
+-- force and torque on me, and the energy
 volModel b pr i j me o d c =
   sp = spOf b 0.0
   cf = volOf b
   nfm = _ix (b.geo 7).z
   fo = c / nfm
   gi = c % nfm
-  mine = i < j
-  out = if mine me o
-  inn = if mine o me
-  po = polyOf b out.kind
-  pn = polyOf b inn.kind
-  -- (the outer's centre less the inner's)
-  doi = if mine (sc3 d (0.0 - 1.0)) d
-  r = if (fo < po.nf && gi < pn.nf) (_volFace b sp cf out.q inn.q doi (po.f0 + fo) (pn.f0 + gi)) _none
-  -- (me's: the outer's, or the opposite force, and the torque that keeps
-  -- the pair's angular momentum)
-  f = if mine r.f (sc3 r.f (0.0 - 1.0))
-  t = if mine r.t (sc3 r.t (0.0 - 1.0) - cross3 d r.f)
-  (f = f; t = t; u = r.u)
+  po = polyOf b me.kind
+  pn = polyOf b o.kind
+  -- (me's centre less o's)
+  doi = sc3 d (0.0 - 1.0)
+  if (fo < po.nf && gi < pn.nf) (_volFace b sp cf me.q o.q doi (po.f0 + fo) (pn.f0 + gi)) _none
 -- outer face fi (its body turned qo) against inner face gi (turned qi),
 -- in the inner's frame: the outer's force and torque (about its centre),
 -- and the energy; nothing where the faces are as far as rc apart
@@ -434,7 +427,7 @@ viewOfBody i0 b =
 
 -- (named, so the kernels are compiled with the program)
 demTerms t b = mdl.termOf demModel t b
-volTerms t b = mdl.termOfIJ volModel t b
+volTerms t b = mdl.termHalf volModel t b
 termK = scene.labelled "terms" (scene.kernel termIns demTerms)
 termKV = scene.labelled "terms" (scene.kernel termIns volTerms)
 viewK = scene.labelled "view" (scene.kernel drawIns viewOfBody)
@@ -596,9 +589,15 @@ _bySpeed bd =
 _bySpin bd =
   s = m.min (bd.col.y / 2.5) 1.0
   (x = 0.2 + 0.8 * s; y = 0.3 + 0.3 * s; z = 0.75 - 0.5 * s)
--- (opaque: lit; additive: the tint, times the item's colour (its
--- strength), unlit)
-litBy s = scene.lit s (r = s.tint.x; g = s.tint.y; b = s.tint.z)
+-- (opaque: lit as plato lights a scene: an ambient 0.25 and its three
+-- default directional lights (each along its direction, as bright as it is
+-- long), fixed to the viewer as the camera is, no specular; additive: the
+-- tint, times the item's colour (its strength), unlit)
+litBy s =
+  n = s.normal
+  lamp lx ly lz = m.max 0.0 (0.0 - (n.x * lx + n.y * ly + n.z * lz))
+  k = 0.25 + lamp 0.4 (0.0 - 0.4) (0.0 - 0.4) + lamp (0.0 - 0.25) (0.0 - 0.0625) (0.0 - 0.25) + lamp 0.0 0.125 (0.0 - 0.125)
+  (r = s.tint.x * k; g = s.tint.y * k; b = s.tint.z * k)
 addBy s = (r = s.tint.x * s.color.r; g = s.tint.y * s.color.g; b = s.tint.z * s.color.b; a = 1.0)
 placedPlain v = placedWith _plain v
 placedKind v = placedWith _byKind v
@@ -612,10 +611,12 @@ bodyItems = [_bodiesBy placedPlain litBy, _bodiesBy placedPlain addBy, _bodiesBy
   , _bodiesBy placedSpin litBy, _bodiesBy placedSpin addBy]
 meshName k mode = (if (mode == 0) "rounded" "ball") + toString k
 -- (the camera fixed, looking down -z at the box's centre (the scene's
--- origin: the view kernel turns the bodies about it), back by zoom times
--- the box; the light fixed with it)
+-- origin: the view kernel turns the bodies about it), orthographic: the
+-- view's half-height zoom times the box's (as 60 degrees showed the centre
+-- from zoom boxes back), the eye 3 boxes back, beyond the turned box's
+-- corners; the light fixed with it)
 viewOf md =
-  cam = (scene.camera [0.0, 0.0, md.zoom * md.box] [0.0, 0.0, 0.0]) <- (near = 0.05 * md.box; far = 10.0 * md.box)
+  cam = (scene.camera [0.0, 0.0, 3.0 * md.box] [0.0, 0.0, 0.0]) <- (ortho = 0.57735 * md.zoom * md.box; near = 0.5 * md.box; far = 6.0 * md.box)
   fr = scene.frame cam (map (\k -> _itemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))
   if md.additive (fr <- (clear = [0.0, 0.0, 0.0]; blend = "add")) (fr <- (clear = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg)))
 _itemOf md k =
@@ -677,8 +678,10 @@ sysOf md =
   bt = boxFor md md.phi
   sd = sideOf md.count
   kMax = mdl.clampI (round (4.18879020 * rlist * rlist * rlist * 0.7 / _leastVol md * 1.15) + 4) 16 160
-  mdl.plan (id = "s3"; count = md.count; dim = 3; kMax = kMax; nterm = if (md.model == 0) (_nfMax md * _nfMax md) (_nvMax md + _neMax md); rlist = rlist \
+  hv = if (md.model == 0) mdl.halved (\x -> x)
+  sys0 = mdl.plan (id = "s3"; count = md.count; dim = 3; kMax = kMax; nterm = if (md.model == 0) (_nfMax md * _nfMax md) (_nvMax md + _neMax md); rlist = rlist \
     ; start = m.max bt (float sd * _most md (\sh -> sh.spacing)); side = sd; reach = reach; boxT = bt; rcut = rcut)
+  hv sys0
 paramsOf md sys = (dt = dt; temp = md.temp; gamma = md.gamma; ens = md.ens; pset = md.pset; boxT = sys.boxT; count = sys.count; kMax = sys.kMax \
   ; nterm = sys.nterm; dim = 3; reach = sys.reach; width = 0.0; rlist = sys.rlist; skin = listSkin; nc = sys.nc; start = sys.start \
   ; side = sys.side; stride = _coprime sys.count (round (0.618 * float sys.count)); c1 = _startOf md 1; c2 = _startOf md 2; c3 = _startOf md 3 \
