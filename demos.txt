@@ -5,4 +5,4 @@ md	Lennard-Jones disks	1024 disks in a periodic box, stepped by WebGPU compute k
 lantern	Lantern	A game: find the way out of a dark maze before the lantern's oil runs dry (canvas)
 flyer	Ring flyer	A game: glide down an endless valley through gold rings (scene: WebGPU or WebGL2)
 shapes	Polygons of Lennard-Jones stuff	Polygons, stars and rectangles made of Lennard-Jones material: NVT or NPT on the GPU, with a panel of parameters
-shapes3d	Polyhedra of Lennard-Jones points	Platonic and Archimedean solids in 3D, DEM (vertex-face and edge-edge LJ) on the GPU, drawn rounded, as spheres, or additively
+shapes3d	Polyhedra of Lennard-Jones points	Platonic and Archimedean solids in 3D on the GPU: Lennard-Jones over both bodies' volumes (or DEM), NVT or NPT, drawn rounded, as spheres, or additively
