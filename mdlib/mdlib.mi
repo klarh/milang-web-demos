@@ -423,6 +423,12 @@ jumpState t b =
   ; vir = st.vir; u = st.u; maxd = 0.0; missed = st.missed; pairs = st.pairs; seed = st.seed; steps = st.steps; tick = st.tick)
 copyBody i b = b.bodies i
 copyState t b = b.state 0
+-- (the state, its random numbers' counter moved on: a system put back to a
+-- checkpoint draws other noise than it drew from there)
+reseeded t b =
+  st = b.state 0
+  (box = st.box; scale = st.scale; vscale = st.vscale; pres = st.pres; presAvg = st.presAvg; temp = st.temp; trot = st.trot \
+  ; vir = st.vir; u = st.u; maxd = 0.0; missed = st.missed; pairs = st.pairs; seed = st.seed; steps = st.steps; tick = st.tick + 1000003)
 
 -- ── The kernels ─────────────────────────────────────────────────
 
@@ -445,6 +451,7 @@ jumpBodyK = scene.labelled "start" (scene.kernel [_f "params" params, _f "bodies
 jumpStateK = scene.labelled "start" (scene.kernel _pst jumpState)
 copyBodyK = scene.labelled "start" (scene.kernel [_f "bodies" body] copyBody)
 copyStateK = scene.labelled "start" (scene.kernel [_f "state" state] copyState)
+reseededK = scene.labelled "start" (scene.kernel [_f "state" state] reseeded)
 -- | The buffers a terms' kernel reads: a model's kernel is made in this
 -- file (see Models), with its functions
 termIns = [_f "params" params, _f "state" state, _f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32]
@@ -510,6 +517,22 @@ _jumped w sys =
   _ = scene.run w sys.id jumpStateK (from = (params = "md.params"; state = "md.s"); out = "md.t"; n = 1)
   _ = scene.run w sys.id copyBodyK (from = (bodies = "md.b"); out = "md.a"; n = sys.count)
   _ = scene.run w sys.id copyStateK (from = (state = "md.t"); out = "md.s"; n = 1)
+  Nothing
+-- | Checkpoints: snapshot copies the bodies and state ("md.a", "md.s") as
+-- they are, on the GPU (taken with a read of the state, so it is the
+-- state read); kept makes the last snapshot the checkpoint (once its read
+-- is found healthy); revert puts the system back to the checkpoint, its
+-- noise drawn anew, and finds the neighbours
+snapshot sys = \w -> _copied w sys "md.a" "md.s" "md.cka" "md.cks"
+kept sys = \w -> _copied w sys "md.cka" "md.cks" "md.oka" "md.oks"
+revert sys = Cons (\w -> _reverted w sys) (rebuild sys "md.a" "md.s")
+_copied w sys a s a2 s2 =
+  _ = scene.run w sys.id copyBodyK (from = (bodies = a); out = a2; n = sys.count)
+  _ = scene.run w sys.id copyStateK (from = (state = s); out = s2; n = 1)
+  Nothing
+_reverted w sys =
+  _ = scene.run w sys.id copyBodyK (from = (bodies = "md.oka"); out = "md.a"; n = sys.count)
+  _ = scene.run w sys.id reseededK (from = (state = "md.oks"); out = "md.s"; n = 1)
   Nothing
 -- | Effects of a step from bodies a, state s to b, t: the model's terms
 -- (its kernel tk; ins adds its own buffers to the names given it), the

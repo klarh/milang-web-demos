@@ -562,7 +562,7 @@ _bgCss md = if (md.bg == 1) "#edede8" "#0a0d14"
 -- shown)
 init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; temp = startT; meas = startT \
   ; comps = startComps; ncomp = 1; sel = 0; shs = [shapeFor (comp 0 4 1.0 3.0)]; bg = 1; order = 6; jump = 1.0; count = startCount; fpsHist = []; model = 0; att = True; color = 0; steps = steps; paused = False; fps = 0.0; panel = True; outline = True \
-  ; ens = 0; blown = 0; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; addressed = False; link = ""; copied = ""; times = []; timedFrames = 0; timed = True \
+  ; ens = 0; reverts = 0; restarts = 0; awaiting = False; readFrame = 0; gen = 0; readGen = 0; okFresh = False; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; addressed = False; link = ""; copied = ""; times = []; timedFrames = 0; timed = True \
   ; since = 0; every = 4; readSince = 1; missed0 = 0.0; missed = 0.0; measRot = startT; pairsIn = 0.0; measU = 0.0; gamma = gamma; byComp = [])
 -- (component k's settings and shape; the components used)
 _comp md k = default (comp 0 4 1.0 3.0) (_l.at md.comps k)
@@ -735,7 +735,8 @@ _clampP p = m.max (m.min p 30.0) 0.01
 _fixedPhi f = float (round (f * 1000.0)) / 1000.0
 _int s d = default d (toInt s)
 _float s d = default d (toFloat s)
-_reshaped md0 =
+_reshaped md1 =
+  md0 = md1 <- (gen = md1.gen + 1; awaiting = False; okFresh = False)
   md = withShape (md0 <- (stepsDone = 0; since = 0; every = 2))
   loom.withEffects md (if (md.backend == "webgpu") (restart md) [])
 -- (a frame not drawn is skipped: the page sends the next one when this
@@ -749,10 +750,10 @@ _smoothed fps dt = if (dt <= 0.0 || dt > 1.0) fps (if (fps == 0.0) (1.0 / dt) (0
 _clampT t = if (t < 0.02) 0.02 (if (t > 5.0) 5.0 t)
 _frameWith md0 =
   sc = stepped md0
-  rd = md0.frames % 10 == 1
-  md = md0 <- (since = sc.since; readSince = if rd sc.since md0.readSince)
+  rd = _reads md0
+  md = md0 <- (since = sc.since; readSince = if rd sc.since md0.readSince; awaiting = rd || md0.awaiting; readFrame = if rd md0.frames md0.readFrame; readGen = if rd md0.gen md0.readGen)
   loom.withEffects md (concat (given md) (concat sc.effects (concat [viewed md, scene.drawing "sh" (viewOf md)] \
-    (concat (if rd [readState] []) (concat (if (md.frames % 30 == 15 && md.ncomp > 1) [readBodies] []) (if (md.frames % 30 == 2) [askTimes] []))))))
+    (concat (if rd [readState, mdl.snapshot (sysOf md)] []) (concat (if (md.frames % 30 == 15 && md.ncomp > 1) [readBodies] []) (if (md.frames % 30 == 2) [askTimes] []))))))
 askTimes w =
   _ = scene.timing w "sh" "t"
   Nothing
@@ -825,15 +826,27 @@ _copyLink w =
 
 -- (what a read of the bodies says: the temperature, the pressure, and the
 -- packing fraction from the box)
--- (a buffer read back: the state measured, unless the system blew up
--- (numbers NaN or infinite: bodies squeezed so hard the forces outran the
--- step), when it starts again, counted)
-_dataIn md d = if (_sound d) (loom.pure (_measured md d)) (_reshaped (md <- (blown = md.blown + 1)))
+-- (a buffer read back: the state measured, and the snapshot taken with it
+-- (if since the last start) kept as the checkpoint; unless the system
+-- blew up (numbers NaN or infinite: bodies squeezed so hard the forces
+-- outran the step): then it goes back to the checkpoint, if one was kept
+-- since it last went back, else starts again; each counted)
+_dataIn md0 d =
+  st = d.name == "md.s"
+  md = if st (md0 <- (awaiting = False)) md0
+  if (_sound d) (if (st && md.readGen == md.gen && len d.data > 0) (loom.withEffects (_measured (md <- (okFresh = True)) d) [mdl.kept (sysOf md)]) \
+    (loom.pure (_measured md d))) (_blownUp md)
+_blownUp md = if md.okFresh (loom.withEffects (md <- (reverts = md.reverts + 1; okFresh = False; since = 0; every = 2)) (mdl.revert (sysOf md))) \
+  (_reshaped (md <- (restarts = md.restarts + 1)))
 _sound d = (_l.at d.data 0) ->
   Nothing = True
   Just {val = st} = if (d.name == "md.s") (mdl.healthy st) (if (d.name == "md.a") (mdl.bodiesHealthy d.data) True)
-_blownNote md = if (md.blown > 0) ("<div class=\"sub\" style=\"color:#e8a33c\">squeezed too hard: the bodies blew up (forces too large for the time step), so they started again" \
-  + (if (md.blown > 1) (" (" + toString md.blown + " times)") "") + "</div>") ""
+-- (the state is read every 10 frames, a snapshot with it; not while a read
+-- is out, unless it has been out 60 frames)
+_reads md0 = md0.frames % 10 == 1 && (not md0.awaiting || md0.frames - md0.readFrame > 60)
+_blownNote md = if (md.reverts + md.restarts > 0) ("<div class=\"sub\" style=\"color:#e8a33c\">squeezed too hard, the bodies blew up (forces too large for the time step): " \
+  + join "; " (concat (if (md.reverts > 0) ["put back to the last checkpoint" + _times md.reverts] []) (if (md.restarts > 0) ["started again" + _times md.restarts] [])) + "</div>") ""
+_times k = if (k > 1) (" (" + toString k + " times)") ""
 _measured md d = if (d.name == "md.a") (md <- (byComp = map (\k -> _tempsOf md k d.data) (_active md))) \
   (_measuredBy md (default (box = 0.0) (_l.at d.data 0)))
 -- (component k's temperatures, from its bodies: sum m v^2 / 2 N, and sum
