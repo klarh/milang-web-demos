@@ -559,14 +559,16 @@ bondOf sh = cubeBond / sh.bond
 -- a spheropolyhedron's mesh: the core grown by r (as plato draws them):
 -- each face moved out along its normal; each edge a strip of a cylinder,
 -- its normal turning from one face's to the other's; each vertex a patch
--- of a sphere, a fan between its faces' normals. As plato's, coarse (an
--- arc a segment: the chord strays from the arc by r (1 - cos(a / 2)), a
--- the angle between the faces' normals: 0.08 r for a cube's edges): the
--- roundness is in the shading, each pixel's normal the vertices'
--- interpolated and made unit again (unitN)
-arcs = 1
+-- of a sphere, a fan between its faces' normals (cut finer: _cutsFor). As
+-- plato's, coarse: an
+-- arc two segments, from each face's normal to their mean (a chord strays
+-- from the arc by r (1 - cos(a / 4)), a the angle between the faces'
+-- normals: 0.08 r for a cube's edges; one segment, 0.29 r, shows as a
+-- chamfer); the roundness is in the shading, each pixel's normal the
+-- vertices' interpolated and made unit again (unitN)
+arcs = 2
 roundedMesh sh r =
-  parts = concat (map (\k -> _facePart sh r k) (range 0 sh.nf)) (concat (map (\e -> _edgePart sh r e) sh.edges) (map (\k -> _vertexPart sh r k) (range 0 sh.nv)))
+  parts = concat (map (\k -> _facePart sh r k) (range 0 sh.nf)) (concat (map (\e -> _edgePart sh r e) sh.edges) (_l.flatMap (\k -> _vertexParts sh r k) (range 0 sh.nv)))
   _joined parts
 -- (parts: positions, normals (v3 each), local indices; joined with
 -- their indices offset)
@@ -590,16 +592,41 @@ _edgePart sh r e =
   ns = map (\j -> _norm (sc3 n0 (1.0 - float j / float arcs) + sc3 n1 (float j / float arcs))) (range 0 (arcs + 1))
   (ps = concat (map (\n -> a + sc3 n r) ns) (map (\n -> b + sc3 n r) ns); ns = concat ns ns \
   ; ix = _l.flatMap (\j -> [j, j + 1, arcs + 1 + j, j + 1, arcs + 2 + j, arcs + 1 + j]) (range 0 arcs))
-_vertexPart sh r k =
+-- (a corner: a fan from its faces' mean normal to the ring of normals
+-- between its faces' (as the edges' strips end), each of its triangles
+-- cut in n^2 and its points inside put on the sphere: the ring's stay on
+-- the chords the strips end on, so no cracks open between them. n by how
+-- far the corner turns (the most between its mean normal and its ring's):
+-- 3 past 40 degrees (a cube's 55), 2 past 20, else 1: a shallow corner,
+-- as the larger solids', is flat enough as it is)
+_cutsFor nc bs =
+  c = fold (\acc b -> m.min acc (dot3 nc b)) 1.0 bs
+  if (c < 0.766) 3 (if (c < 0.9397) 2 1)
+_vertexParts sh r k =
   v = _at sh.verts k
   ring = default [] (_l.at sh.rings k)
   m0 = len ring
   rn = map (\f -> _at sh.normals f) ring
   nc = _norm (fold (\a n -> a + n) zero3 rn)
-  arc j = _l.flatMap (\t -> [_norm (sc3 (_at rn j) (1.0 - float t / float arcs) + sc3 (_at rn ((j + 1) % m0)) (float t / float arcs))]) (range 0 arcs)
-  ns = Cons nc (_l.flatMap arc (range 0 m0))
+  arc j = map (\t -> _norm (sc3 (_at rn j) (1.0 - float t / float arcs) + sc3 (_at rn ((j + 1) % m0)) (float t / float arcs))) (range 0 arcs)
+  bs = _l.flatMap arc (range 0 m0)
   nb = m0 * arcs
-  (ps = map (\n -> v + sc3 n r) ns; ns = ns; ix = _l.flatMap (\j -> [0, 1 + j, 1 + (j + 1) % nb]) (range 0 nb))
+  cuts = _cutsFor nc bs
+  map (\j -> _capTri cuts v r nc (_at bs j) (_at bs ((j + 1) % nb))) (range 0 nb)
+-- (the triangle a b c (directions) cut in n^2: point (i; j) at
+-- a + (b - a) i / n + (c - a) j / n, i + j <= n, on the sphere unless on
+-- b c)
+_capTri n v r a b c =
+  pts = _l.flatMap (\i -> map (\j -> _capPt v r a b c n i j) (range 0 (n + 1 - i))) (range 0 (n + 1))
+  at i j = _rowAt n i + j
+  ups = _l.flatMap (\i -> _l.flatMap (\j -> [at i j, at (i + 1) j, at i (j + 1)]) (range 0 (n - i))) (range 0 n)
+  downs = _l.flatMap (\i -> _l.flatMap (\j -> [at (i + 1) j, at (i + 1) (j + 1), at i (j + 1)]) (range 0 (n - i - 1))) (range 0 (n - 1))
+  (ps = map (\q -> q.p) pts; ns = map (\q -> q.n) pts; ix = concat ups downs)
+_rowAt n i = fold (\acc a -> acc + n + 1 - a) 0 (range 0 i)
+_capPt v r a b c n i j =
+  d = a + sc3 (b - a) (float i / float n) + sc3 (c - a) (float j / float n)
+  u = _norm d
+  (p = v + sc3 (if (i + j == n) d u) r; n = u)
 
 -- ── Drawing ─────────────────────────────────────────────────────
 
@@ -691,11 +718,12 @@ ballItems = comptime [_ballBy ballPlain ballLit, _ballBy ballPlain ballAdd, _bal
 -- textures (ao.col: lit, as on screen; ao.pos: where each pixel's point
 -- is, in the view's frame from the box's centre, w 1 where a body is;
 -- ao.nrm: its normal in the view's frame), then each pixel on screen is
--- its colour darkened by the share of aoK points about it (in the
+-- its colour darkened by the share of points about it (aoK of them, in the
 -- hemisphere its normal faces, out to aoR) that are behind what was drawn
 -- there, nearer the eye (and within aoR of the point: farther, the body
--- in front is not near enough to shade it).
-aoK = 16
+-- in front is not near enough to shade it): the points turned from pixel
+-- to pixel, and blurred over 4 x 4 pixels, so the shadows are soft.
+aoK = 8
 aoR = 1.2
 aoStrength = 0.9
 -- (a point and a normal in the view's frame: the point from the box's
@@ -722,36 +750,64 @@ gBallItems = comptime [_gBallBy ballPlain, _gBallBy ballKind, _gBallBy ballTurn,
 -- (the pass on screen: a pixel of ao.* at f, in the textures' pixels,
 -- clamped inside them)
 _texel name sz f = shader.load name (shader.toIvec (x = shader.clamp 0.0 (sz.x - 1.0) f.x; y = shader.clamp 0.0 (sz.y - 1.0) f.y))
-aoShade s =
+-- (the occlusion at each pixel, into ao.occ (with its point's depth and
+-- whether there is one, for the blur): its aoK points turned about the
+-- eye's axis, and their distances shifted, by the pixel's place in a 2 x
+-- 2 tile (a Bayer matrix's order), so that the blur after, over 4 x 4,
+-- averages 4 such sets: 32 points, without bands or grain. (A tile of 4
+-- x 4, 16 sets, cost a third of the frames: neighbouring pixels' points
+-- far apart, the texture's cache misses)
+aoOcc s =
   sz = shader.texSize "ao.col"
   at = (x = s.frag.x; y = s.frag.y)
-  c = _texel "ao.col" sz at
   p = _texel "ao.pos" sz at
   n = _texel "ao.nrm" sz at
   o = s.view * (x = 0.0; y = 0.0; z = 0.0; w = 1.0)
-  -- (sample k: a point of a Fibonacci sphere, turned into n's hemisphere,
-  -- nearer the centre the lower k; its pixel; whether it is hidden)
+  px = floor s.frag.x
+  py = floor s.frag.y
+  cell = shader.int (px - 2.0 * floor (px / 2.0) + 2.0 * (py - 2.0 * floor (py / 2.0)))
+  jit = (shader.table [0.0, 2.0, 3.0, 1.0] cell + 0.5) / 4.0
+  -- (point k: of a Fibonacci sphere, turned by the tile's angle, into n's
+  -- hemisphere, nearer the centre the lower k; whether it is hidden)
   hidden k =
     z = 1.0 - (2.0 * float k + 1.0) / float aoK
     rr = m.sqrt (m.max 0.0 (1.0 - z * z))
-    ph = 2.3999632 * float k
+    ph = 2.3999632 * float k + 6.2831853 * jit
     d0 = (x = rr * m.cos ph; y = rr * m.sin ph; z = z)
     f = if (d0.x * n.x + d0.y * n.y + d0.z * n.z < 0.0) (0.0 - 1.0) 1.0
-    t = float (k + 1) / float aoK
-    l = aoR * (0.15 + 0.85 * t * t) * f
+    t = (float k + jit) / float aoK
+    l = aoR * (0.1 + 0.9 * t * t) * f
     q = (x = p.x + d0.x * l; y = p.y + d0.y * l; z = p.z + d0.z * l)
     cl = s.proj * (x = q.x + o.x; y = q.y + o.y; z = q.z + o.z; w = 1.0)
     sp = _texel "ao.pos" sz (x = (cl.x / cl.w + 1.0) * 0.5 * sz.x; y = (1.0 - cl.y / cl.w) * 0.5 * sz.y)
     near = shader.smoothstep 0.0 1.0 (aoR / m.max 0.0001 (m.abs (p.z - sp.z)))
     if (sp.w > 0.5 && sp.z > q.z + 0.03) near 0.0
   go k acc = if (k >= aoK) acc (go (k + 1) (acc + hidden k))
-  occ = go 0 0.0 / float aoK
+  occ = if (p.w > 0.5) (go 0 0.0 / float aoK) 0.0
+  (r = occ; g = p.z; b = p.w)
+-- (on screen: each pixel's colour darkened by the occlusion averaged over
+-- the 4 x 4 tile about it, of the pixels whose points are near its own in
+-- depth (so a body's occlusion does not bleed onto one far behind it))
+aoShade s =
+  sz = shader.texSize "ao.col"
+  at = (x = s.frag.x; y = s.frag.y)
+  c = _texel "ao.col" sz at
+  p = _texel "ao.pos" sz at
+  tap j acc =
+    a = (x = at.x + float (j % 4 - 2); y = at.y + float (j / 4 - 2))
+    q = _texel "ao.occ" sz a
+    w = if (q.z > 0.5 && m.abs (q.y - p.z) < 0.5 * aoR) 1.0 0.0
+    (x = acc.x + w * q.x; y = acc.y + w)
+  go j acc = if (j >= 16) acc (go (j + 1) (tap j acc))
+  b = go 0 (x = 0.0; y = 0.0)
+  occ = if (b.y > 0.5) (b.x / b.y) 0.0
   k = if (p.w > 0.5) (1.0 - aoStrength * occ) 1.0
   (r = c.x * k; g = c.y * k; b = c.z * k)
 aoTextures w =
   _ = scene.texture w "s3" "ao.col" (width = 0; height = 0; format = "rgba8")
   _ = scene.texture w "s3" "ao.pos" (width = 0; height = 0; format = "rgba16f")
   _ = scene.texture w "s3" "ao.nrm" (width = 0; height = 0; format = "rgba16f")
+  _ = scene.texture w "s3" "ao.occ" (width = 0; height = 0; format = "rgba16f")
   Nothing
 -- (a square, for the impostors)
 quad = scene.meshOf [0.0 - 1.0, 0.0 - 1.0, 0.0, 1.0, 0.0 - 1.0, 0.0, 0.0 - 1.0, 1.0, 0.0, 1.0, 1.0, 0.0] [] [] [0, 1, 2, 2, 1, 3]
@@ -770,7 +826,8 @@ viewOf md =
   fr = scene.frame cam (map (\k -> _itemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))
   bg = default [0.04, 0.05, 0.08] (_l.at backgrounds md.bg)
   if md.additive (fr <- (clear = [0.0, 0.0, 0.0]; blend = "add")) \
-    (if md.ao (scene.frame cam [scene.post aoShade] |> scene.passes [scene.intoAll ["ao.col", "ao.pos", "ao.nrm"] ((scene.frame cam (map (\k -> _gItemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))) <- (clear = concat bg [0.0]))]) \
+    (if md.ao (scene.frame cam [scene.post aoShade] |> scene.passes [scene.intoAll ["ao.col", "ao.pos", "ao.nrm"] ((scene.frame cam (map (\k -> _gItemOf md k) (filter (\k -> _nOf md k > 0) (_active md)))) <- (clear = concat bg [0.0])) \
+      , scene.into "ao.occ" (scene.frame cam [scene.post aoOcc])]) \
       (fr <- (clear = bg)))
 _itemOf md k =
   it = default (error "no colouring") (_l.at (if (md.mode == 1) ballItems bodyItems) (2 * md.color + (if md.additive 1 0)))
@@ -910,9 +967,9 @@ _geoGiven md sys w =
   Nothing
 restart md =
   sys = sysOf md
-  Cons (shaped md) (mdl.setup sys (paramsOf md sys) (kindsOf md))
+  Cons (shaped md) (Cons (mdl.define sys "terms0" termKV) (Cons (mdl.define sys "terms1" termK) (mdl.setup sys (paramsOf md sys) (kindsOf md))))
 _ins r = r <- (geo = "geo")
-stepped md = mdl.scheduled (sysOf md) (if (md.model == 0) termKV termK) _ins md.every md.since (_pairs md)
+stepped md = mdl.scheduled (sysOf md) ("terms" + toString md.model) _ins md.every md.since (_pairs md)
 _pairs md = if md.paused 0 (md.steps / 2)
 viewed md w =
   _ = scene.buffer w "s3" "cam" (shader.vec 4) [md.rot]
