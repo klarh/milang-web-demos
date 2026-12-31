@@ -269,6 +269,14 @@ _ee b sp me o d pi pj e = if (e < pi.ne) (edgeEdges b sp me.q o.q d pi pj e) _no
 -- Each pair once: the faces of the body of the lower index outer; the
 -- other's force the opposite, its torque what keeps the pair's angular
 -- momentum. (tools/volume.py: its prototype, and checks.)
+--
+-- Compacted (mdlib's compacted): of each pair within reach, only the face
+-- pairs whose bounding spheres come within rc (volNear: as _volFace skips
+-- the rest, which add exactly nothing) are listed and evaluated, then
+-- summed by pair; the list's cap grows when a step needs more (the steps
+-- since the checkpoint done again). The address's dense=1 evaluates every
+-- face pair as before (the same forces, up to rounding); cap, the list's
+-- first size a body.
 volOf b =
   g = b.geo 6
   h = b.geo 7
@@ -398,12 +406,29 @@ _volFace b sp cf qo qi doi fi gi =
   fg = faceOf b sp gi
   co = mdl.unrotate qi doi
   nf = mdl.unrotate qi (mdl.rotate qo (xyz fo.n))
-  cf0 = co + mdl.unrotate qi (mdl.rotate qo fo.cen)
-  dcc = cf0 - fg.cen
-  far = m.sqrt (dot3 dcc dcc) - fo.rad - fg.rad >= cf.rc
+  far = _volGap b sp qo qi doi fi gi >= cf.rc
   go k acc = if (k >= fo.nq) acc (go (k + 1) (_volNode b sp cf qo qi co nf gi (b.geo (sp.nOff + fo.q0 + k)) acc))
   a = if far (u = 0.0; f = zero3; t = zero3) (go 0 (u = 0.0; f = zero3; t = zero3))
   (f = sc3 (mdl.rotate qi a.f) cf.rho2; t = sc3 (mdl.rotate qi a.t) cf.rho2; u = cf.rho2 * a.u)
+-- (how far apart faces fi and gi are at least: their bounding spheres',
+-- the outer's centroid turned into the inner's frame)
+_volGap b sp qo qi doi fi gi =
+  fo = faceOf b sp fi
+  fg = faceOf b sp gi
+  cf0 = mdl.unrotate qi doi + mdl.unrotate qi (mdl.rotate qo fo.cen)
+  dcc = cf0 - fg.cen
+  m.sqrt (dot3 dcc dcc) - fo.rad - fg.rad
+-- the volume model's near test (mdlib's nearTerm), as volModel takes its
+-- term: whether face pair c can add anything (as _volFace skips it)
+volNear b pr i j me o d c =
+  sp = spOf b 0.0
+  cf = volOf b
+  nfm = _ix (b.geo 7).z
+  fo = c / nfm
+  gi = c % nfm
+  po = polyOf b me.kind
+  pn = polyOf b o.kind
+  fo < po.nf && gi < pn.nf && _volGap b sp me.q o.q (sc3 d (0.0 - 1.0)) (po.f0 + fo) (pn.f0 + gi) < cf.rc
 -- one quadrature point of the outer face (body frame, w its weight)
 -- against the inner face
 _volNode b sp cf qo qi co nf gi nd acc =
@@ -450,6 +475,11 @@ demTerms t b = mdl.termOf demModel t b
 volTerms t b = mdl.termHalf volModel t b
 termK = comptime (scene.labelled "terms" (scene.kernel termIns demTerms))
 termKV = comptime (scene.labelled "terms" (scene.kernel termIns volTerms))
+-- (the volume model compacted: its near face pairs, then only those)
+volNearTerms t b = mdl.nearTerm volNear t b
+volListed e b = mdl.termListed volModel e b
+nearKV = comptime (scene.labelled "near" (scene.append (concat mdl.nearIns [shader.field "geo" (shader.vec 4)]) volNearTerms))
+listedKV = comptime (scene.labelled "terms" (scene.kernel (concat mdl.listedIns [shader.field "geo" (shader.vec 4)]) volListed))
 viewK = comptime (scene.labelled "view" (scene.kernel drawIns viewOfBody))
 
 -- ── The shapes, on the CPU ──────────────────────────────────────
@@ -865,6 +895,7 @@ init = (backend = ""; why = ""; frames = 0; stepsDone = 0; held = keys.empty; te
   ; comps = [comp 1]; ncomp = 1; shs = [_cube]; count = startCount; att = True; model = 0; mode = 0; radius = 1.0; additive = False; ao = True; glow = 0.12 \
   ; color = 0; bg = 0; rot = startRot; zoom = 1.9; drag = Nothing; box = 0.0; steps = steps; paused = False; gamma = gamma \
   ; ens = 0; reverts = 0; restarts = 0; awaiting = False; readFrame = 0; gen = 0; readGen = 0; okFresh = False; phi = phi; pset = 1.0; measP = 0.0; measPhi = phi; measU = 0.0; pairsIn = 0.0; missed = 0.0 \
+  ; capPer = 128; dense = False; need = 0.0; grows = 0 \
   ; since = 0; every = 2; readSince = 1; missed0 = 0.0; fps = 0.0; fpsHist = []; panel = True \
   ; addressed = False; link = ""; copied = ""; times = []; timed = True)
 _comp md k = default (comp 1) (_l.at md.comps k)
@@ -905,7 +936,11 @@ sysOf md =
   hv = if (md.model == 0) mdl.halved (\x -> x)
   sys0 = mdl.plan (id = "s3"; count = md.count; dim = 3; kMax = kMax; nterm = if (md.model == 0) (_nfMax md * _nfMax md) (_nvMax md + _neMax md); rlist = rlist \
     ; start = m.max bt (float sd * _most md (\sh -> sh.spacing)); side = sd; reach = reach; boxT = bt; rcut = rcut)
-  hv sys0
+  if (_compact md) (mdl.compacted (capOf md) "near0" (hv sys0)) (hv sys0)
+-- (the volume model's face pairs compacted (mdlib's compacted), unless
+-- the address says dense; capPer a body, grown when a step needs more)
+_compact md = md.model == 0 && not md.dense
+capOf md = md.count * md.capPer
 paramsOf md sys = (dt = dt; temp = md.temp; gamma = md.gamma; ens = md.ens; pset = md.pset; boxT = sys.boxT; count = sys.count; kMax = sys.kMax \
   ; nterm = sys.nterm; dim = 3; reach = sys.reach; width = 0.0; rlist = sys.rlist; skin = listSkin; nc = sys.nc; start = sys.start \
   ; side = sys.side; stride = _coprime sys.count (round (0.618 * float sys.count)); c1 = _startOf md 1; c2 = _startOf md 2; c3 = _startOf md 3 \
@@ -976,9 +1011,10 @@ _geoGiven md sys w =
   Nothing
 restart md =
   sys = sysOf md
-  Cons (shaped md) (Cons (mdl.define sys "terms0" termKV) (Cons (mdl.define sys "terms1" termK) (mdl.setup sys (paramsOf md sys) (kindsOf md))))
+  Cons (shaped md) (Cons (mdl.define sys "terms0" termKV) (Cons (mdl.define sys "terms1" termK) (Cons (mdl.define sys "near0" nearKV) \
+    (Cons (mdl.define sys "listed0" listedKV) (mdl.setup sys (paramsOf md sys) (kindsOf md))))))
 _ins r = r <- (geo = "geo")
-stepped md = mdl.scheduled (sysOf md) ("terms" + toString md.model) _ins md.every md.since (_pairs md)
+stepped md = mdl.scheduled (sysOf md) (if (_compact md) "listed0" ("terms" + toString md.model)) _ins md.every md.since (_pairs md)
 _pairs md = if md.paused 0 (md.steps / 2)
 viewed md w =
   _ = scene.buffer w "s3" "cam" (shader.vec 4) [md.rot]
@@ -1089,8 +1125,22 @@ _frameWith md0 =
 _dataIn md0 d =
   st = d.name == "md.s"
   md = if st (md0 <- (awaiting = False)) md0
-  if (_sound d) (if (st && md.readGen == md.gen && len d.data > 0) (loom.withEffects (_measured (md <- (okFresh = True)) d) [mdl.kept (sysOf md)]) \
-    (loom.pure (_measured md d))) (_blownUp md)
+  need = if (st && _compact md) (_needOf d) 0.0
+  if (_sound d && need > float (capOf md) && md.readGen == md.gen) (_grown md need) \
+  (if (_sound d) (if (st && md.readGen == md.gen && len d.data > 0) (loom.withEffects (_measured (md <- (okFresh = True)) d) [mdl.kept (sysOf md)]) \
+    (loom.pure (_measured md d))) (_blownUp md))
+_needOf d = (_l.at d.data 0) ->
+  Nothing = 0.0
+  Just {val = x} = x.need
+-- (a step needed more near face pairs than the cap: the cap made half as
+-- large again as needed, and the steps since the checkpoint done again;
+-- or, if none was kept since it last went back, its bodies started again
+-- (mdlib's respawn: its kernels kept, not made again))
+_grown md0 need =
+  md = md0 <- (capPer = (round (1.5 * need) + md0.count - 1) / md0.count; grows = md0.grows + 1; okFresh = False; since = 0; every = 2)
+  sys = sysOf md
+  if md0.okFresh (loom.withEffects md (Cons (mdl.capped sys) (mdl.revert sys))) \
+    (loom.withEffects (md <- (gen = md.gen + 1; awaiting = False; stepsDone = 0)) (Cons (mdl.capped sys) (mdl.respawn sys)))
 _blownUp md = if md.okFresh (loom.withEffects (md <- (reverts = md.reverts + 1; okFresh = False; since = 0; every = 2)) (mdl.revert (sysOf md))) \
   (_reshaped (md <- (restarts = md.restarts + 1)))
 _sound d = (_l.at d.data 0) ->
@@ -1104,7 +1154,7 @@ _blownNote md = if (md.reverts + md.restarts > 0) ("<div class=\"sub\" style=\"c
 _times k = if (k > 1) (" (" + toString k + " times)") ""
 _measured md d = _measuredBy md (default (box = 0.0) (_l.at d.data 0))
 _measuredBy md st = if (st.box <= 0.0) md (_following (md <- (meas = st.temp; measRot = st.trot; measP = st.presAvg; box = st.box \
-  ; measPhi = volTot md / (st.box * st.box * st.box); pairsIn = 0.5 * st.pairs; missed = st.missed; measU = st.u / float md.count \
+  ; measPhi = volTot md / (st.box * st.box * st.box); pairsIn = 0.5 * st.pairs; missed = st.missed; measU = st.u / float md.count; need = st.need \
   ; every = mdl.retune md.every md.readSince md.missed0 st listSkin; missed0 = st.missed)))
 _following md = if (md.ens == 0) (md <- (pset = _clampP md.measP)) (md <- (phi = _clampPhi (_fixed3n md.measPhi)))
 _fixed3n f = float (round (f * 1000.0)) / 1000.0
@@ -1132,7 +1182,8 @@ queryOf md = _l.flatMap (\p -> p) [_q "shape" (keyOf (_shOf md 0).name) "cube", 
   , if md.additive (_q "glow" (_fixed3 md.glow) (_fixed3 0.12)) [], _q "color" (default "" (_l.at _colorKeys md.color)) "plain" \
   , _q "bg" (default "" (_l.at _bgKeys md.bg)) "dark" \
   , if (md.ens == 0) (_q "phi" (_fixed3 md.phi) (_fixed3 phi)) [(key = "ens"; value = "npt"), (key = "P"; value = _fixed3 md.pset)] \
-  , _q "T" (_fixed3 md.temp) (_fixed3 startT), _q "steps" (toString md.steps) (toString steps), _q "gamma" (_fixed3 md.gamma) (_fixed3 gamma)]
+  , _q "T" (_fixed3 md.temp) (_fixed3 startT), _q "steps" (toString md.steps) (toString steps), _q "gamma" (_fixed3 md.gamma) (_fixed3 gamma) \
+  , _q "dense" (if md.dense "1" "0") "0", _q "cap" (toString md.capPer) "128"]
 _q k v d = if (v == d) [] [(key = k; value = v)]
 _fromAddress md q = if (len q == 0) (loom.pure md) (_reshaped (_addressed md q))
 _addressed md q = (_setComp md (\c -> c <- (solid = _named (map (\s -> keyOf s.name) solids) (_qs q "shape") c.solid))) <- ( \
@@ -1140,7 +1191,8 @@ _addressed md q = (_setComp md (\c -> c <- (solid = _named (map (\s -> keyOf s.n
   ; radius = _clampR (_float (_qs q "radius") md.radius); additive = _flag (_qs q "additive") md.additive; ao = _flag (_qs q "ao") md.ao; glow = _clampG (_float (_qs q "glow") md.glow) \
   ; color = _named _colorKeys (_qs q "color") md.color; bg = _named _bgKeys (_qs q "bg") md.bg \
   ; ens = _named ["nvt", "npt"] (_qs q "ens") md.ens; phi = _clampPhi (_float (_qs q "phi") md.phi); pset = _clampP (_float (_qs q "P") md.pset) \
-  ; temp = _clampT (_float (_qs q "T") md.temp); steps = 2 * (_qi q "steps" md.steps 2 64 / 2); gamma = m.max (m.min (_float (_qs q "gamma") md.gamma) 10.0) 0.0)
+  ; temp = _clampT (_float (_qs q "T") md.temp); steps = 2 * (_qi q "steps" md.steps 2 64 / 2); gamma = m.max (m.min (_float (_qs q "gamma") md.gamma) 10.0) 0.0 \
+  ; dense = _flag (_qs q "dense") md.dense; capPer = _qi q "cap" md.capPer 16 100000)
 _qs q k = default "" (address.param q k)
 _qi q k d lo hi = _clampI (_int (_qs q k) d) lo hi
 _named names v d = default d (_l.at (filter (\k -> default "" (_l.at names k) == v) (range 0 (len names))) 0)
@@ -1240,6 +1292,7 @@ _panel md =
   + "<span>pairs in reach</span><span class=\"num\">" + toString (round md.pairsIn) + "</span>" \
   + "<span>pairs / s</span><span class=\"num\">" + _big (md.pairsIn * md.fps * float (2 * _pairs md)) + "</span>" \
   + "<span>" + (if (md.model == 0) "point-face pairs / s (at most)" "feature pairs / s") + "</span><span class=\"num\">" + _big (2.0 * md.pairsIn * _evals md * md.fps * float (2 * _pairs md)) + "</span>" \
+  + (if (_compact md) ("<span>near face pairs (most)</span><span class=\"num\" id=\"need\">" + toString (round md.need) + " / " + toString (capOf md) + "</span>") "") \
   + "<span>lists every</span><span class=\"num\">" + toString md.every + " steps</span>" \
   + (if (md.missed > 0.0) ("<span>missed</span><span class=\"num\">" + toString (round md.missed) + "</span>") "") + "</div>" \
   + _timesShown md \
