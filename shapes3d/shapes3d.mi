@@ -347,12 +347,21 @@ _edgeVol b sp cf fc n h p c0 c1 k acc =
   -- t - s = d sinh xi, d = |sd|: the points graded toward the foot, as the
   -- 1/rho^2 there needs, at every scale between |sd| and the edge's length)
   d = m.max (m.abs ed.sd) 0.001
-  x0 = m.asinh ((0.0 - ed.s) / d)
-  x1 = m.asinh ((sm - ed.s) / d)
-  x2 = m.asinh ((ed.ll - ed.s) / d)
+  x0 = asinhOf ((0.0 - ed.s) / d)
+  x1 = asinhOf ((sm - ed.s) / d)
+  x2 = asinhOf ((ed.ll - ed.s) / d)
   go q a = if (q >= 12) a (go (q + 1) (_edgeNode cf h ed d c0 c1 (if (q < 6) (0.5 * (x0 + x1)) (0.5 * (x1 + x2))) (if (q < 6) (0.5 * (x1 - x0)) (0.5 * (x2 - x1))) (q % 6) a))
   one = go 0 zero4
   (a = (x = acc.a.x + one.x; y = acc.a.y + one.y; z = 0.0; w = 0.0); g = acc.g - sc3 ed.mo one.z)
+-- (asinh, without cancelling: WGSL's asinh x is log (x + sqrt (x^2 + 1)),
+-- and Metal's (Macs) is near that, which for x below about -2000 (a foot
+-- on an edge's line, far along it: aligned cubes) is log 0; so of |x|,
+-- the sign put back, and a series near 0)
+asinhOf x =
+  a = m.abs x
+  a2 = a * a
+  y = if (a < 0.125) (a * (1.0 - a2 / 6.0 + a2 * a2 * 0.075 - a2 * a2 * a2 * 0.04464286)) (m.log (a + m.sqrt (a2 + 1.0)))
+  if (x < 0.0) (0.0 - y) y
 _edgeNode cf h ed d c0 c1 mid half q acc =
   xi = mid + half * gl6x q
   u = d * m.sinh xi
