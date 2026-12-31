@@ -96,9 +96,19 @@ qmul a b = (x = a.w * b.x + b.w * a.x + a.y * b.z - a.z * b.y; y = a.w * b.y + b
   ; z = a.w * b.z + b.w * a.z + a.x * b.y - a.y * b.x; w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
 conj q = (x = 0.0 - q.x; y = 0.0 - q.y; z = 0.0 - q.z; w = q.w)
 -- | v turned by q (into the world from the body's frame)
-rotate q v = xyz (qmul (qmul q (v4 v 0.0)) (conj q))
+rotate q v = _rotated (xyz q) q.w v
+-- (q v q*, q = (u; w), in closed form: no product of products, whose
+-- inlined parts would each be computed again where used)
+_rotated u w v = sc3 v (w * w - dot3 u u) + sc3 u (2.0 * dot3 u v) + sc3 (cross3 u v) (2.0 * w)
 -- | v turned by q's inverse (into the body's frame)
 unrotate q v = rotate (conj q) v
+-- | q's turn as a matrix (mat3: c0 c1 c2, its columns): m * v is rotate
+-- q v, scaled as that is by |q|^2 (q need not be a unit)
+rotMat q = _rotMat q.x q.y q.z q.w
+_rotMat a b c d =
+  (c0 = v3 (d * d + a * a - b * b - c * c) (2.0 * (a * b + d * c)) (2.0 * (a * c - d * b)) \
+  ; c1 = v3 (2.0 * (a * b - d * c)) (d * d - a * a + b * b - c * c) (2.0 * (b * c + d * a)) \
+  ; c2 = v3 (2.0 * (a * c + d * b)) (2.0 * (b * c - d * a)) (d * d - a * a - b * b + c * c))
 -- (the body frame's angular momentum of q, p: 1/2 q* p over |q|^2, so the
 -- same for q and p scaled together)
 bodyL q p = sc3 (xyz (qmul (conj q) p)) (0.5 / dot4 q q)
@@ -322,14 +332,16 @@ baroK = 0.02
 --    q nterm + c: the near terms (md.near, md.nearn of them, up to cap);
 -- 3. each near term evaluated (termListed: the model's term, as termHalf
 --    has it), into md.terms;
--- 4. the entries ordered by their slot (nearKey), and each slot's run of
---    them summed (pairSumListed: found by binary search), into md.pairs,
---    as pairSumHalf makes it.
+-- 4. the entries grouped by their slot, a counting sort: each slot's
+--    counted (nearCount), the counts scanned into where each slot's begin
+--    (slotStart), the entries' indices put there (scene.bin, packed:
+--    nearBin), and each slot's summed (pairSumBinned), into md.pairs, as
+--    pairSumHalf makes it.
 --
--- Past cap, terms are counted but left out: the state's need is the most a
--- step has needed, so a program reading it can grow cap and go back to its
--- checkpoint (overflow is never silent). The sums are in no fixed order:
--- a step's forces are the same up to rounding.
+-- Past cap, terms are counted but left out: the state's need is the most
+-- entries a step has needed, so a program reading it can grow cap and go
+-- back to its checkpoint (overflow is never silent). The sums are in no
+-- fixed order: a step's forces are the same up to rounding.
 
 -- (slot q kept: its neighbour within reach, of the higher index)
 nearPair q b =
@@ -376,21 +388,15 @@ termListed model e b =
   r2 = dot3 d d
   bound = (b.kinds me.kind).geo.x + (b.kinds o.kind).geo.x + pr.reach
   _switched pr d r2 bound (model b pr i j me o d c)
--- (step 4: entry e's slot, those past the count after every slot)
-nearKey e b =
-  pr = b.params 0
-  if (e < b.nearn 0) (b.near e / pr.nterm) (pr.count * pr.kMax)
--- (slot q's run of entries in sorted (nv of them) summed)
-pairSumListed q b =
-  pr = b.params 0
-  cap = (b.cap 0).n
-  nv = if (b.nearn 0 < cap) (b.nearn 0) cap
-  -- (the first of sorted[lo, hi) whose key is at least q)
-  lower lo hi = if (lo >= hi) lo (if ((b.sorted ((lo + hi) / 2)).k < q) (lower ((lo + hi) / 2 + 1) hi) (lower lo ((lo + hi) / 2)))
-  e0 = lower 0 nv
-  go e f t = if (e >= nv) (f = f; t = t) (if ((b.sorted e).k /= q) (f = f; t = t) \
-    (go (e + 1) (add4 f (b.terms (b.sorted e).i).f) (add4 t (b.terms (b.sorted e).i).t)))
-  if (b.nbr q <= q / pr.kMax) (f = zero4; t = zero4) (go e0 zero4 zero4)
+-- (step 4: entry e's slot, counted, and its bin)
+nearBin e b = b.near e / (b.params 0).nterm
+nearCount e b = (at = nearBin e b; val = 1)
+-- (slot q's entries summed: from starts q to starts (q + 1))
+pairSumBinned q b =
+  k = b.starts (q + 1)
+  go s f t = if (s >= k) (f = f; t = t) (_binAdd (s + 1) (b.terms (b.slots s)) f t go)
+  go (b.starts q) zero4 zero4
+_binAdd s x f t go = go s (add4 f x.f) (add4 t x.t)
 
 -- ── Neighbours ──────────────────────────────────────────────────
 
@@ -539,12 +545,14 @@ copyStateK = comptime (scene.labelled "start" (scene.kernel [_f "state" state] c
 reseededK = comptime (scene.labelled "start" (scene.kernel [_f "state" state] reseeded))
 nearPairK = comptime (scene.labelled "near" (scene.append (concat _pst [_f "bodies" body, _f "kinds" kind, _f "nbr" shader.i32]) nearPair))
 nearTermsK = comptime (scene.labelled "near" (scene.kernel [_f "params" params, _f "npn" shader.i32] nearTerms))
-nearKeyK = comptime (scene.labelled "near" (scene.order [_f "params" params, _f "near" shader.i32, _f "nearn" shader.i32] nearKey))
-pairSumListedK = comptime (scene.labelled "move" (scene.kernel [_f "params" params, _f "nbr" shader.i32, _f "sorted" key, _f "terms" term, _f "nearn" shader.i32, _f "cap" size] pairSumListed))
+nearBinK = comptime (scene.labelled "near" (scene.bin 1 [_f "params" params, _f "near" shader.i32] nearBin))
+nearCountK = comptime (scene.labelled "near" (scene.accumulate "add" [_f "params" params, _f "near" shader.i32] nearCount))
+slotStartK = comptime (scene.labelled "near" (scene.scan [_f "slotc" shader.i32] (\q b -> b.slotc q)))
+pairSumBinnedK = comptime (scene.labelled "move" (scene.kernel [_f "starts" shader.i32, _f "slots" shader.i32, _f "terms" term] pairSumBinned))
 -- (mdlib's kernels, by name: defined once (setup), run by name, their
 -- code not sent again with each run)
 kernels = [(name = "md.spawn"; k = spawnK), (name = "md.startState"; k = startStateK), (name = "md.move"; k = moveK), (name = "md.pairSum"; k = pairSumK), (name = "md.pairSumHalf"; k = pairSumHalfK), (name = "md.pairSumR"; k = pairSumRK), (name = "md.rev"; k = revK), (name = "md.reduce0"; k = reduce0K), (name = "md.reduceN"; k = reduceNK), (name = "md.state"; k = stateK), (name = "md.order"; k = orderK), (name = "md.start"; k = startK), (name = "md.nbr"; k = nbrK), (name = "md.ref"; k = refK), (name = "md.jumpBody"; k = jumpBodyK), (name = "md.jumpState"; k = jumpStateK), (name = "md.copyBody"; k = copyBodyK), (name = "md.copyState"; k = copyStateK), (name = "md.reseeded"; k = reseededK) \
-  , (name = "md.nearPair"; k = nearPairK), (name = "md.nearTerms"; k = nearTermsK), (name = "md.nearKey"; k = nearKeyK), (name = "md.pairSumListed"; k = pairSumListedK)]
+  , (name = "md.nearPair"; k = nearPairK), (name = "md.nearTerms"; k = nearTermsK), (name = "md.nearBin"; k = nearBinK), (name = "md.nearCount"; k = nearCountK), (name = "md.slotStart"; k = slotStartK), (name = "md.pairSumBinned"; k = pairSumBinnedK)]
 -- | The buffers a terms' kernel reads: a model's kernel is made in this
 -- file (see Models), with its functions; a compacted system's near test
 -- (nearTerm) reads np too, its terms (termListed) near
@@ -571,12 +579,6 @@ halved sys = sys <- (half = True)
 -- (near terms) at most, the model's near test defined as nearK (an append
 -- kernel of nearTerm), its terms' kernel (step's tk) of termListed
 compacted cap nearK sys = sys <- (cap = cap; nearK = nearK)
--- | An effect giving a compacted system's cap (after compacted with
--- another: then revert, the steps since the checkpoint done again)
-capped sys = \w -> _capped w sys
-_capped w sys =
-  _ = scene.buffer w sys.id "md.cap" size [(n = sys.cap; pad = 0)]
-  Nothing
 _fit len0 r k = if (float (k + 1) * r > len0) k (_fit len0 r (k + 1))
 -- (each sum's length: n / 64, rounded up, to 1)
 _sums n = if (n <= 1) [] (Cons ((n + 63) / 64) (_sums ((n + 63) / 64)))
@@ -591,7 +593,7 @@ _setup w sys pr kinds =
   _ = scene.buffer w sys.id "md.kinds" kind kinds
   _ = scene.buffer w sys.id "md.mode" size [(n = if sys.half 1 0; pad = 0)]
   _ = scene.buffer w sys.id "md.nearn" shader.i32 [0]
-  _ = _capped w sys
+  _ = scene.buffer w sys.id "md.slotc" shader.i32 (map (\i -> 0) (range 0 (sys.count * sys.kMax)))
   _ = map (\k -> scene.buffer w sys.id ("md.size" + toString k) size [(n = _sizeIn sys k; pad = 0)]) (range 0 (len sys.sums))
   _respawn w sys
 -- | Effects that start a set-up system again: its bodies spawned anew and
@@ -676,8 +678,13 @@ _listed w sys tk ins a s =
   _ = scene.run w sys.id "md.nearTerms" (from = (params = "md.params"; npn = "md.npn"); out = "md.npt"; n = 1)
   _ = scene.run w sys.id sys.nearK (from = ins (tf <- (np = "md.np")); out = "md.near"; counts = "md.nearn"; n = sys.count * sys.kMax * sys.nterm; cap = sys.cap; count = (buffer = "md.npt"; at = 0))
   _ = scene.run w sys.id tk (from = ins (tf <- (near = "md.near")); out = "md.terms"; n = sys.cap; count = (buffer = "md.nearn"; at = 0))
-  _ = scene.run w sys.id "md.nearKey" (from = (params = "md.params"; near = "md.near"; nearn = "md.nearn"); out = "md.sorted"; n = sys.cap)
-  scene.run w sys.id "md.pairSumListed" (from = (params = "md.params"; nbr = "md.nbr"; sorted = "md.sorted"; terms = "md.terms"; nearn = "md.nearn"; cap = "md.cap"); out = "md.pairs"; n = sys.count * sys.kMax)
+  nf = (params = "md.params"; near = "md.near")
+  nn = (buffer = "md.nearn"; at = 0)
+  _ = scene.clear w sys.id "md.slotc"
+  _ = scene.run w sys.id "md.nearCount" (from = nf; out = "md.slotc"; n = sys.cap; count = nn)
+  _ = scene.run w sys.id "md.slotStart" (from = (slotc = "md.slotc"); out = "md.starts"; n = sys.count * sys.kMax)
+  _ = scene.run w sys.id "md.nearBin" (from = nf; out = "md.slots"; counts = "md.slotn"; n = sys.cap; cells = sys.count * sys.kMax; starts = "md.starts"; count = nn)
+  scene.run w sys.id "md.pairSumBinned" (from = (starts = "md.starts"; slots = "md.slots"; terms = "md.terms"); out = "md.pairs"; n = sys.count * sys.kMax)
 
 -- ── Models (here, with the kernels: a kernel's functions are compiled
 -- with it only from its own file) ──────────────────────────────

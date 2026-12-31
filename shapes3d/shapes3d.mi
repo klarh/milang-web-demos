@@ -405,9 +405,11 @@ _volFace b sp cf qo qi doi fi gi =
   fo = faceOf b sp fi
   fg = faceOf b sp gi
   co = mdl.unrotate qi doi
-  nf = mdl.unrotate qi (mdl.rotate qo (xyz fo.n))
+  -- (the outer's frame turned into the inner's: a matrix, made once)
+  rel = mdl.rotMat (mdl.qmul (mdl.conj qi) qo)
+  nf = rel * xyz fo.n
   far = _volGap b sp qo qi doi fi gi >= cf.rc
-  go k acc = if (k >= fo.nq) acc (go (k + 1) (_volNode b sp cf qo qi co nf gi (b.geo (sp.nOff + fo.q0 + k)) acc))
+  go k acc = if (k >= fo.nq) acc (go (k + 1) (_volNode b sp cf rel co nf gi (b.geo (sp.nOff + fo.q0 + k)) acc))
   a = if far (u = 0.0; f = zero3; t = zero3) (go 0 (u = 0.0; f = zero3; t = zero3))
   (f = sc3 (mdl.rotate qi a.f) cf.rho2; t = sc3 (mdl.rotate qi a.t) cf.rho2; u = cf.rho2 * a.u)
 -- (how far apart faces fi and gi are at least: their bounding spheres',
@@ -431,8 +433,8 @@ volNear b pr i j me o d c =
   fo < po.nf && gi < pn.nf && _volGap b sp me.q o.q (sc3 d (0.0 - 1.0)) (po.f0 + fo) (pn.f0 + gi) < cf.rc
 -- one quadrature point of the outer face (body frame, w its weight)
 -- against the inner face
-_volNode b sp cf qo qi co nf gi nd acc =
-  x = co + mdl.unrotate qi (mdl.rotate qo (xyz nd))
+_volNode b sp cf rel co nf gi nd acc =
+  x = co + rel * xyz nd
   _volPair b sp cf x (x - co) nf nd.w gi acc
 _volPair b sp cf x arm nf w gi ac =
   fg = faceOf b sp gi
@@ -1139,8 +1141,8 @@ _needOf d = (_l.at d.data 0) ->
 _grown md0 need =
   md = md0 <- (capPer = (round (1.5 * need) + md0.count - 1) / md0.count; grows = md0.grows + 1; okFresh = False; since = 0; every = 2)
   sys = sysOf md
-  if md0.okFresh (loom.withEffects md (Cons (mdl.capped sys) (mdl.revert sys))) \
-    (loom.withEffects (md <- (gen = md.gen + 1; awaiting = False; stepsDone = 0)) (Cons (mdl.capped sys) (mdl.respawn sys)))
+  if md0.okFresh (loom.withEffects md (mdl.revert sys)) \
+    (loom.withEffects (md <- (gen = md.gen + 1; awaiting = False; stepsDone = 0)) (mdl.respawn sys))
 _blownUp md = if md.okFresh (loom.withEffects (md <- (reverts = md.reverts + 1; okFresh = False; since = 0; every = 2)) (mdl.revert (sysOf md))) \
   (_reshaped (md <- (restarts = md.restarts + 1)))
 _sound d = (_l.at d.data 0) ->
