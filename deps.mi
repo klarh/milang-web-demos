@@ -5,4 +5,4 @@ canvas = import' "github:klarh/milang-bits-web/canvas@v0.11.2" (sha256 = "6fa0d8
 events = import' "github:klarh/milang-bits-web/events@v0.11.2" (sha256 = "6fa0d8a7bac479d6b277f1d1a9d7d0736bf1fba81070c8dca5203db2ea24029f")
 idiomorph = import' "github:klarh/milang-bits-web/idiomorph@v0.11.2" (sha256 = "6fa0d8a7bac479d6b277f1d1a9d7d0736bf1fba81070c8dca5203db2ea24029f")
 address = import' "github:klarh/milang-bits-web/address@v0.11.2" (sha256 = "6fa0d8a7bac479d6b277f1d1a9d7d0736bf1fba81070c8dca5203db2ea24029f")
-scene = import' "github:klarh/milang-bits-web/scene3d-web@v0.11.2" (sha256 = "6fa0d8a7bac479d6b277f1d1a9d7d0736bf1fba81070c8dca5203db2ea24029f")
+scene = import' "github:klarh/milang-bits-web/scene3d-web@v0.12.0" (sha256 = "38a2da3c1f17b07fc3d8c8c4e8b4c417cc5c0ea86063cac498da294e826ee49a")
